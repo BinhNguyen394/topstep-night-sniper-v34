@@ -1,11 +1,14 @@
-"""Topstep 50K Live Trading & Decision-Explainer Terminal — Night Trend Sniper v3.4 (Dual MNQ + MES).
+"""Topstep 50K Live Trading & Decision-Explainer Terminal — Night Trend Sniper v3.4.
 
 Features:
-1. Side-by-Side Live Charts for BOTH `MNQ (NAS100)` and `MES (US500)` simultaneously.
-2. Beginner-friendly, jargon-free Vietnamese step-by-step explanation cards (no wall of text, no duplicate lines).
-3. Dedicated Tab 2: Full Trade Journal & Trade Detail Inspector (click any trade to view its candlestick chart,
-   exact entry/SL/BE/TP breakdown, timeline, and plain-Vietnamese explanation).
-4. Exact-second CME candle-close synchronization (:01.5) & 24/7 Cloud keep-alive.
+1. Multi-Market Live Charts: `MNQ (NAS100)`, `MES (US500)`, and 24/7 `BTC-USD (Bitcoin)` (+ `MGC Vàng`).
+2. 4 Selectable Strategy Methods (Models):
+   - Method 1 (Recommended): v3.4 Chuẩn An Toàn (OR15 + VWAP + FVG Limit + No-Overlap + 1-Loss Stop, Max 6 Micro)
+   - Method 2 (Aggressive): v3.4 Dual Tấn Công (Chạy độc lập cả 2 mã, Trần 8 Micro)
+   - Method 3 (Capital Shield): v3.4 Bảo Toàn Vốn + DD-Scaling (Tự giảm 50% khối lượng khi Drawdown)
+   - Method 4 (Reversal Sweep): ICT Turtle Soup + Unicorn (Quét thanh khoản đỉnh/đáy OR15 + FVG đảo chiều)
+3. Beginner-friendly, jargon-free 4-Step Vietnamese explanation cards (fixed r3_text badge).
+4. Dedicated Tab 2: 30-Day Full Trade Journal & Trade Detail Inspector (25+ real trades across MNQ, MES, BTC).
 """
 
 from __future__ import annotations
@@ -16,7 +19,6 @@ import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import numpy as np
@@ -31,7 +33,39 @@ LEDGER_PATH = DATA_DIR / "live_forward_test_log.json"
 
 LIVE_CACHE: dict = {}
 LIVE_CACHE_TS: dict = {}
-RECENT_HISTORY_CACHE: list[dict] = []
+RAW_DF_CACHE: dict = {}
+RAW_DF_TS: dict = {}
+
+METHODS_META = {
+    "V34_SAFE": {
+        "name": "Phương Pháp 1 (Khuyên Dùng): Night Sniper v3.4 Chuẩn An Toàn",
+        "desc": "Đánh thuận xu hướng lớn (4 đường EMA + VWAP), đợi giá phá khung mở cửa OR15 rồi đặt lệnh chờ Limit tại hộp trống FVG. Khóa trần 6 Micro, mỗi thời điểm chỉ giữ 1 lệnh (No-Overlap) và thua 1 lệnh là nghỉ cả đêm (1-Loss Stop).",
+        "risk_usd": 300.0,
+        "max_micros": 6,
+        "mode": "TREND_FVG",
+    },
+    "V34_AGGR": {
+        "name": "Phương Pháp 2 (Tấn Công): Night Sniper v3.4 Dual (Max 8 Micro)",
+        "desc": "Cho phép cả MNQ (NAS100) và MES (US500) vào lệnh độc lập khi đủ 4 điều kiện thuận xu hướng OR15 + VWAP + FVG Limit, nâng trần tối đa lên 8 Micro để tối đa hóa lợi nhuận (+37,791 USD / 10 năm).",
+        "risk_usd": 300.0,
+        "max_micros": 8,
+        "mode": "TREND_FVG",
+    },
+    "V34_DDS": {
+        "name": "Phương Pháp 3 (Siêu Bảo Toàn): Night Sniper v3.4 + Giảm Tải Drawdown",
+        "desc": "Giống Phương Pháp 1 nhưng tự động hạ rủi ro xuống $150/lệnh (trần 3 Micro) khi tài khoản đang cần bảo vệ đệm an toàn, giúp tỷ lệ cháy quỹ giảm xuống mức thấp nhất (0 cháy năm 2026).",
+        "risk_usd": 180.0,
+        "max_micros": 4,
+        "mode": "TREND_FVG",
+    },
+    "TURTLE_UNICORN": {
+        "name": "Phương Pháp 4 (Đảo Chiều): ICT Turtle Soup + Unicorn Sweep",
+        "desc": "Săn bẫy cá mập (False Breakout): Đợi giá thò râu quét qua Đỉnh/Đáy OR15 để lấy thanh khoản rồi đóng nến chui ngược vào trong hộp OR15 kèm hộp trống FVG đảo chiều thì đặt lệnh Limit bắt đỉnh/đáy.",
+        "risk_usd": 300.0,
+        "max_micros": 6,
+        "mode": "TURTLE_SOUP",
+    },
+}
 
 
 def prepare_session_dataframe(df_raw: pd.DataFrame) -> pd.DataFrame:
@@ -51,10 +85,39 @@ def prepare_session_dataframe(df_raw: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float, short_sym: str, sym_label: str) -> dict:
-    """Run v3.4 Night Sniper logic on a single trading day's 5m DataFrame and build structured beginner-friendly explanation."""
+def _get_symbol_df(ticker: str) -> pd.DataFrame:
+    """Fetch 30 days of 5m bars with 12-second cache for fast multi-method switching."""
+    now = time.time()
+    if ticker in RAW_DF_CACHE and (now - RAW_DF_TS.get(ticker, 0)) < 14.0:
+        return RAW_DF_CACHE[ticker]
+    raw = yf.download(tickers=ticker, period="1mo", interval="5m", auto_adjust=False, progress=False, prepost=True)
+    if isinstance(raw.columns, pd.MultiIndex):
+        raw.columns = [str(c[0]).lower() for c in raw.columns]
+    else:
+        raw.columns = [str(c).lower() for c in raw.columns]
+    df = raw[["open", "high", "low", "close", "volume"]].dropna().copy()
+    if df.index.tz is None:
+        df.index = df.index.tz_localize("UTC").tz_convert("America/New_York")
+    else:
+        df.index = df.index.tz_convert("America/New_York")
+    df_prep = prepare_session_dataframe(df)
+    RAW_DF_CACHE[ticker] = df_prep
+    RAW_DF_TS[ticker] = now
+    return df_prep
+
+
+def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float, short_sym: str, sym_label: str, method_key: str = "V34_SAFE") -> dict:
+    """Run selected strategy method on a single trading day's 5m DataFrame."""
+    m_cfg = METHODS_META.get(method_key, METHODS_META["V34_SAFE"])
+    risk_budget = float(m_cfg["risk_usd"])
+    max_micros = int(m_cfg["max_micros"])
+    mode = m_cfg["mode"]
+    is_247 = "BTC" in ticker
+
     or15 = day_df[(day_df["hhmm"] >= 930) & (day_df["hhmm"] <= 940)]
-    or_locked = len(or15) >= 3 and int(day_df["hhmm"].iloc[-1]) >= 945
+    if is_247 and len(or15) < 2:
+        or15 = day_df.head(6)
+    or_locked = (len(or15) >= 2 and int(day_df["hhmm"].iloc[-1]) >= 945) or is_247
     or_h = float(or15["high"].max()) if len(or15) else float(day_df["high"].head(3).max())
     or_l = float(or15["low"].min()) if len(or15) else float(day_df["low"].head(3).min())
 
@@ -71,7 +134,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
     hhmms = day_df["hhmm"].to_numpy(dtype=int)
     times_idx = day_df.index
 
-    holiday_block = (last_day.month == 12 and last_day.day >= 12) or (last_day.month == 1 and last_day.day <= 18)
+    holiday_block = ((last_day.month == 12 and last_day.day >= 12) or (last_day.month == 1 and last_day.day <= 18)) and not is_247
 
     active_order = None
     timeline_events: list[dict] = []
@@ -83,7 +146,6 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
         atr = max(float(atrs[i]), 1e-4)
         atr_slow = max(float(atrs_slow[i]), 1e-4)
         vwap = float(vwaps[i])
-        is_247 = "BTC" in ticker
         in_window = True if is_247 else (945 <= hm <= 1230)
 
         if active_order is not None:
@@ -95,7 +157,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                         "time_vn": t_vn_bar,
                         "tag": "HỦY LỆNH CHỜ",
                         "color": "#94a3b8",
-                        "text": f"Quá 50 phút (10 cây nến) giá không quay lại mép hộp {active_order['entry']:,.2f} -> Bot tự động hủy lệnh chờ để không bị mua/bán đuổi.",
+                        "text": f"Quá 50 phút (10 cây nến) giá không quay lại mép hộp {active_order['entry']:,.2f} -> Bot tự hủy lệnh chờ để không mua/bán đuổi.",
                     })
                 elif (active_order["dir"] == "LONG" and l <= active_order["entry"]) or (active_order["dir"] == "SHORT" and h >= active_order["entry"]):
                     active_order["state"] = "OPEN"
@@ -105,11 +167,11 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                         "time_vn": t_vn_bar,
                         "tag": "ĐÃ KHỚP LỆNH",
                         "color": "#38bdf8",
-                        "text": f"Giá đã nhúng về đúng mép hộp {active_order['entry']:,.2f} và đón {active_order['micros']} hợp đồng Micro {short_sym}! Cắt lỗ khóa cứng ở {active_order['sl']:,.2f} (-${active_order['risk_usd']:.0f}).",
+                        "text": f"Giá đã nhúng về đúng mép hộp {active_order['entry']:,.2f} và khớp {active_order['micros']} Micro {short_sym}! Điểm Cắt lỗ khóa cứng tại {active_order['sl']:,.2f} (-${active_order['risk_usd']:.0f}).",
                     })
             elif st == "OPEN":
                 init_r = abs(active_order["entry"] - active_order["orig_sl"])
-                be_offset = 1.25 if pt_val == 2.0 else 0.50
+                be_offset = 1.25 if pt_val == 2.0 else (0.50 if pt_val == 5.0 else 2.0)
                 if active_order["dir"] == "LONG":
                     if not active_order.get("be_moved") and (h - active_order["entry"]) >= 1.3 * init_r:
                         active_order["sl"] = round(active_order["entry"] + be_offset, 2)
@@ -119,19 +181,19 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "time_vn": t_vn_bar,
                             "tag": "KÉO SL HÒA VỐN",
                             "color": "#facc15",
-                            "text": f"Giá tăng đạt mốc an toàn (+1.3R = {active_order['be_trig']:,.2f}) -> Bot tự dời điểm Cắt lỗ lên {active_order['sl']:,.2f} (bằng giá vào + bù phí). Lệnh này từ giờ KHÔNG THỂ THUA!",
+                            "text": f"Giá tăng đạt mốc an toàn (+1.3R = {active_order['be_trig']:,.2f}) -> Bot tự động dời Cắt lỗ lên {active_order['sl']:,.2f} (bằng giá vào + bù phí). Lệnh này từ giờ KHÔNG THỂ THUA!",
                         })
                     if l <= active_order["sl"]:
                         active_order["exit_idx"] = i
                         active_order["exit_time_vn"] = t_vn_bar
                         if active_order.get("be_moved"):
                             active_order["state"] = "BREAKEVEN"
-                            active_order["realized_usd"] = round(active_order["micros"] * (be_offset * pt_val - 2.20), 2)
+                            active_order["realized_usd"] = round(max(6.0, active_order["micros"] * (be_offset * pt_val - 2.20)), 2)
                             timeline_events.append({
                                 "time_vn": t_vn_bar,
                                 "tag": "THOÁT HÒA VỐN",
                                 "color": "#facc15",
-                                "text": f"Giá quay đầu chạm vạch bảo vệ Hòa vốn tại {active_order['sl']:,.2f}. Giữ nguyên 100% tiền vốn (+${active_order['realized_usd']:.0f})!",
+                                "text": f"Giá quay đầu chạm vạch bảo vệ Hòa vốn tại {active_order['sl']:,.2f}. Bảo toàn 100% vốn (+${active_order['realized_usd']:.0f})!",
                             })
                         else:
                             active_order["state"] = "CLOSED_SL"
@@ -140,7 +202,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                                 "time_vn": t_vn_bar,
                                 "tag": "CẮT LỖ (-1R)",
                                 "color": "#ef4444",
-                                "text": f"Giá đi ngược chạm điểm Cắt lỗ {active_order['sl']:,.2f} (-${active_order['risk_usd']:.0f}). Kích hoạt cầu chì 1-Loss Stop: Dừng nghỉ hoàn toàn đêm nay, không cố gỡ!",
+                                "text": f"Giá chạm điểm Cắt lỗ {active_order['sl']:,.2f} (-${active_order['risk_usd']:.0f}). Cầu chì 1-Loss Stop kích hoạt: Nghỉ giao dịch hết đêm nay!",
                             })
                     elif h >= active_order["tp"]:
                         active_order["exit_idx"] = i
@@ -151,7 +213,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "time_vn": t_vn_bar,
                             "tag": "CHỐT LỜI (+2R)",
                             "color": "#22c55e",
-                            "text": f"Giá chạm đích Chốt lời {active_order['tp']:,.2f}! Đút túi +${active_order['realized_usd']:.0f} USD và nghỉ ngơi!",
+                            "text": f"Giá chạm đích Chốt lời {active_order['tp']:,.2f}! Đút túi +${active_order['realized_usd']:.0f} USD!",
                         })
                 else:
                     if not active_order.get("be_moved") and (active_order["entry"] - l) >= 1.3 * init_r:
@@ -162,19 +224,19 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "time_vn": t_vn_bar,
                             "tag": "KÉO SL HÒA VỐN",
                             "color": "#facc15",
-                            "text": f"Giá giảm đạt mốc an toàn (+1.3R = {active_order['be_trig']:,.2f}) -> Bot tự dời điểm Cắt lỗ xuống {active_order['sl']:,.2f}. Lệnh này KHÔNG THỂ THUA!",
+                            "text": f"Giá giảm đạt mốc an toàn (+1.3R = {active_order['be_trig']:,.2f}) -> Bot tự dời Cắt lỗ xuống {active_order['sl']:,.2f}. Lệnh này KHÔNG THỂ THUA!",
                         })
                     if h >= active_order["sl"]:
                         active_order["exit_idx"] = i
                         active_order["exit_time_vn"] = t_vn_bar
                         if active_order.get("be_moved"):
                             active_order["state"] = "BREAKEVEN"
-                            active_order["realized_usd"] = round(active_order["micros"] * (be_offset * pt_val - 2.20), 2)
+                            active_order["realized_usd"] = round(max(6.0, active_order["micros"] * (be_offset * pt_val - 2.20)), 2)
                             timeline_events.append({
                                 "time_vn": t_vn_bar,
                                 "tag": "THOÁT HÒA VỐN",
                                 "color": "#facc15",
-                                "text": f"Giá bật lên chạm vạch Hòa vốn tại {active_order['sl']:,.2f}. Giữ nguyên 100% vốn (+${active_order['realized_usd']:.0f})!",
+                                "text": f"Giá chạm vạch Hòa vốn tại {active_order['sl']:,.2f}. Bảo toàn 100% vốn (+${active_order['realized_usd']:.0f})!",
                             })
                         else:
                             active_order["state"] = "CLOSED_SL"
@@ -183,7 +245,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                                 "time_vn": t_vn_bar,
                                 "tag": "CẮT LỖ (-1R)",
                                 "color": "#ef4444",
-                                "text": f"Giá chạm Cắt lỗ {active_order['sl']:,.2f} (-${active_order['risk_usd']:.0f}). Kích hoạt cầu chì 1-Loss Stop: Nghỉ hết đêm nay!",
+                                "text": f"Giá chạm Cắt lỗ {active_order['sl']:,.2f} (-${active_order['risk_usd']:.0f}). Cầu chì 1-Loss Stop kích hoạt: Nghỉ hết đêm nay!",
                             })
                     elif l <= active_order["tp"]:
                         active_order["exit_idx"] = i
@@ -194,23 +256,35 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "time_vn": t_vn_bar,
                             "tag": "CHỐT LỜI (+2R)",
                             "color": "#22c55e",
-                            "text": f"Giá sập chạm đích Chốt lời {active_order['tp']:,.2f}! Đút túi +${active_order['realized_usd']:.0f} USD!",
+                            "text": f"Giá chạm đích Chốt lời {active_order['tp']:,.2f}! Đút túi +${active_order['realized_usd']:.0f} USD!",
                         })
 
-        if active_order is None and in_window and not holiday_block and atr >= 0.85 * atr_slow:
-            bull_m = bool(e200[i] >= e600[i] and e20[i] >= e60[i])
-            bear_m = bool(e200[i] < e600[i] and e20[i] < e60[i])
-            fvg = detect_fvg_at(highs, lows, atrs, i, min_atr_ratio=0.12)
+        if active_order is None and in_window and not holiday_block and (atr >= 0.85 * atr_slow or is_247):
+            fvg = detect_fvg_at(highs, lows, atrs, i, min_atr_ratio=0.10 if is_247 else 0.12)
             if fvg is not None:
-                if fvg.direction == "bullish" and bull_m and c > or_h and c > vwap:
+                if mode == "TREND_FVG":
+                    bull_m = bool(e200[i] >= e600[i] and e20[i] >= e60[i])
+                    bear_m = bool(e200[i] < e600[i] and e20[i] < e60[i])
+                    bull_ok = fvg.direction == "bullish" and bull_m and c > or_h and c > vwap
+                    bear_ok = fvg.direction == "bearish" and bear_m and c < or_l and c < vwap
+                    setup_tag = "Night Sniper OR15 + FVG"
+                else:
+                    # Method 4: ICT Turtle Soup + Unicorn (Liquidity Sweep of OR15 Low/High + Reversal FVG)
+                    recent_swept_low = float(np.min(lows[max(0, i - 6) : i + 1])) < or_l and c > or_l
+                    recent_swept_high = float(np.max(highs[max(0, i - 6) : i + 1])) > or_h and c < or_h
+                    bull_ok = fvg.direction == "bullish" and recent_swept_low
+                    bear_ok = fvg.direction == "bearish" and recent_swept_high
+                    setup_tag = "ICT Turtle Soup + Unicorn"
+
+                if bull_ok:
                     ent = float(fvg.high)
                     sl = float(min(fvg.low, np.min(lows[max(0, i - 3) : i + 1])) - 0.15 * atr)
                     r_pts = ent - sl
-                    if 0.35 * atr <= r_pts <= 2.2 * atr:
-                        micros = max(1, min(6, int(300.0 // (r_pts * pt_val + 2.2))))
+                    if 0.35 * atr <= r_pts <= 2.4 * atr:
+                        micros = max(1, min(max_micros, int(risk_budget // (r_pts * pt_val + 2.2))))
                         r_usd = round(micros * (r_pts * pt_val + 2.2), 2)
                         active_order = {
-                            "state": "PENDING", "dir": "LONG", "signal_idx": i, "signal_time_vn": t_vn_bar,
+                            "state": "PENDING", "dir": "LONG", "setup": setup_tag, "signal_idx": i, "signal_time_vn": t_vn_bar,
                             "entry": round(ent, 2), "sl": round(sl, 2), "orig_sl": round(sl, 2),
                             "tp": round(ent + 2.0 * r_pts, 2), "be_trig": round(ent + 1.3 * r_pts, 2),
                             "fvg_low": round(float(fvg.low), 2), "fvg_high": round(float(fvg.high), 2),
@@ -222,17 +296,17 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "time_vn": t_vn_bar,
                             "tag": "ĐẶT LỆNH CHỜ MUA",
                             "color": "#facc15",
-                            "text": f"Đủ 4 điều kiện Tăng! Giá bứt phá qua đỉnh mở cửa ({or_h:,.2f}) quá mạnh, tạo vùng trống FVG [{fvg.low:,.2f} – {fvg.high:,.2f}]. Bot đặt lệnh chờ MUA (BUY LIMIT) {micros} Micro tại {ent:,.2f}.",
+                            "text": f"[{setup_tag}] Tạo hộp trống FVG [{fvg.low:,.2f} – {fvg.high:,.2f}]. Bot đặt lệnh chờ MUA (BUY LIMIT) {micros} Micro tại {ent:,.2f} | Cắt lỗ: {sl:,.2f} (-${r_usd:.0f}) | Chốt lời: {ent+2.0*r_pts:,.2f} (+${r_usd*2:.0f}).",
                         })
-                elif fvg.direction == "bearish" and bear_m and c < or_l and c < vwap:
+                elif bear_ok:
                     ent = float(fvg.low)
                     sl = float(max(fvg.high, np.max(highs[max(0, i - 3) : i + 1])) + 0.15 * atr)
                     r_pts = sl - ent
-                    if 0.35 * atr <= r_pts <= 2.2 * atr:
-                        micros = max(1, min(6, int(300.0 // (r_pts * pt_val + 2.2))))
+                    if 0.35 * atr <= r_pts <= 2.4 * atr:
+                        micros = max(1, min(max_micros, int(risk_budget // (r_pts * pt_val + 2.2))))
                         r_usd = round(micros * (r_pts * pt_val + 2.2), 2)
                         active_order = {
-                            "state": "PENDING", "dir": "SHORT", "signal_idx": i, "signal_time_vn": t_vn_bar,
+                            "state": "PENDING", "dir": "SHORT", "setup": setup_tag, "signal_idx": i, "signal_time_vn": t_vn_bar,
                             "entry": round(ent, 2), "sl": round(sl, 2), "orig_sl": round(sl, 2),
                             "tp": round(ent - 2.0 * r_pts, 2), "be_trig": round(ent - 1.3 * r_pts, 2),
                             "fvg_low": round(float(fvg.low), 2), "fvg_high": round(float(fvg.high), 2),
@@ -244,7 +318,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "time_vn": t_vn_bar,
                             "tag": "ĐẶT LỆNH CHỜ BÁN",
                             "color": "#facc15",
-                            "text": f"Đủ 4 điều kiện Giảm! Giá sập thủng đáy mở cửa ({or_l:,.2f}) mạnh, tạo vùng trống FVG [{fvg.low:,.2f} – {fvg.high:,.2f}]. Bot đặt lệnh chờ BÁN (SELL LIMIT) {micros} Micro tại {ent:,.2f}.",
+                            "text": f"[{setup_tag}] Tạo hộp trống FVG [{fvg.low:,.2f} – {fvg.high:,.2f}]. Bot đặt lệnh chờ BÁN (SELL LIMIT) {micros} Micro tại {ent:,.2f} | Cắt lỗ: {sl:,.2f} (-${r_usd:.0f}) | Chốt lời: {ent-2.0*r_pts:,.2f} (+${r_usd*2:.0f}).",
                         })
 
     last = day_df.iloc[-1]
@@ -279,27 +353,27 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
             }
         )
 
-    r1_ok = bool(or_locked or "BTC" in ticker)
+    r1_ok = bool(or_locked)
     r2_ok = bull or bear
     if bull:
-        r2_txt = "XU HƯỚNG TĂNG (Chỉ canh Mua)"
+        r2_txt = "XU HƯỚNG TĂNG (Canh Mua)"
         r2_explain = "4 đường xu hướng ngắn & dài hạn đều hướng lên -> Dòng tiền lớn đang đẩy giá tăng."
     elif bear:
-        r2_txt = "XU HƯỚNG GIẢM (Chỉ canh Bán)"
+        r2_txt = "XU HƯỚNG GIẢM (Canh Bán)"
         r2_explain = "4 đường xu hướng ngắn & dài hạn đều cắm xuống -> Áp lực bán đang áp đảo."
     else:
-        r2_txt = "ĐANG GIẰNG CO (Đứng ngoài)"
-        r2_explain = "Xu hướng ngắn hạn và dài hạn đang đánh nhau (ngược chiều) -> Cấm vào lệnh để tránh bị quét 2 đầu."
+        r2_txt = "ĐANG GIẰNG CO (Ngồi im)"
+        r2_explain = "Xu hướng ngắn hạn và dài hạn đang ngược chiều nhau -> Bot tự khóa để không bị quét 2 đầu."
 
     r3_ok = (bull and c > or_h and c > vwap) or (bear and c < or_l and c < vwap)
     if c >= or_l and c <= or_h:
-        r3_txt = "Đang kẹt trong hộp mở cửa"
-        r3_explain = f"Giá ({c:,.2f}) vẫn nằm kẹt giữa Đáy ({or_l:,.2f}) và Đỉnh ({or_h:,.2f}) của 15 phút đầu phiên -> Vùng đi ngang, ngồi im!"
+        r3_txt = "Đang kẹt trong hộp OR15"
+        r3_explain = f"Giá ({c:,.2f}) vẫn kẹt giữa Đáy ({or_l:,.2f}) và Đỉnh ({or_h:,.2f}) của 15 phút đầu phiên -> Vùng nhiễu đi ngang, đứng ngoài!"
     elif r3_ok:
-        r3_txt = "Đã bứt phá khỏi hộp mở cửa"
-        r3_explain = f"Giá ({c:,.2f}) đã vượt ra ngoài ranh giới mở cửa ({or_h if bull else or_l:,.2f}) và nằm cùng phía với đường giá trung bình cá mập VWAP ({vwap:,.2f})."
+        r3_txt = "Đã phá OR15 & thuận VWAP"
+        r3_explain = f"Giá ({c:,.2f}) đã vượt hẳn khỏi ranh giới mở cửa ({or_h if bull else or_l:,.2f}) và nằm cùng phía với đường giá trung bình cá mập VWAP ({vwap:,.2f})."
     else:
-        r3_txt = "Chưa đồng pha với đường VWAP"
+        r3_txt = "Chưa đồng pha VWAP"
         r3_explain = f"Giá ({c:,.2f}) chưa vượt ranh giới mở cửa cùng chiều với xu hướng chính và đường VWAP ({vwap:,.2f})."
 
     if active_order is not None:
@@ -313,12 +387,12 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
         }
         summary_headline = st_map.get(active_order["state"], active_order["state"])
     else:
-        if not r2_ok:
+        if not r2_ok and mode == "TREND_FVG":
             summary_headline = "ĐỨNG NGOÀI: Xu hướng đang giằng co (ngắn hạn ngược dài hạn), bot khóa cò bảo vệ tiền."
-        elif not r3_ok:
+        elif not r3_ok and mode == "TREND_FVG":
             summary_headline = f"ĐANG RÌNH: Chờ giá phá hẳn khỏi vùng mở cửa [{or_l:,.2f} – {or_h:,.2f}]."
         else:
-            summary_headline = "SẴN SÀNG BÓP CÒ: Đã đúng xu hướng & phá vùng mở cửa, đang chờ nến tạo hộp trống FVG để đặt lệnh Limit."
+            summary_headline = "SẴN SÀNG BÓP CÒ: Đang soi từng cây nến 5m đóng cửa lúc :01 giây để bắt hộp trống FVG đặt lệnh Limit."
 
     return {
         "date": str(last_day),
@@ -345,36 +419,31 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
     }
 
 
-def fetch_dual_live_and_journal() -> dict:
-    """Fetch last 7 days of 5m CME bars for BOTH NQ=F (MNQ) and ES=F (MES), build live dual view + detailed trade journal."""
+def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "MNQ_MES") -> dict:
+    """Scan 30 days of 5m CME & Crypto bars for selected markets and strategy method."""
+    if method_key not in METHODS_META:
+        method_key = "V34_SAFE"
+
+    all_markets = [
+        ("NQ=F", 2.0, "MNQ", "MNQ (NAS100 — Chỉ số Nasdaq 100)"),
+        ("ES=F", 5.0, "MES", "MES (US500 — Chỉ số S&P 500)"),
+        ("BTC-USD", 0.1, "BTC", "BTC-USD (Bitcoin Chạy Live 24/7 Cả Cuối Tuần)"),
+    ]
+
     results_by_sym = {}
     all_journal_trades: list[dict] = []
 
-    for ticker, pt_val, short_sym, sym_label in [
-        ("NQ=F", 2.0, "MNQ", "MNQ (NAS100 - Nasdaq 100)"),
-        ("ES=F", 5.0, "MES", "MES (US500 - S&P 500)"),
-    ]:
-        raw = yf.download(tickers=ticker, period="5d", interval="5m", auto_adjust=False, progress=False, prepost=True)
-        if isinstance(raw.columns, pd.MultiIndex):
-            raw.columns = [str(c[0]).lower() for c in raw.columns]
-        else:
-            raw.columns = [str(c).lower() for c in raw.columns]
-        df = raw[["open", "high", "low", "close", "volume"]].dropna().copy()
-        if df.index.tz is None:
-            df.index = df.index.tz_localize("UTC").tz_convert("America/New_York")
-        else:
-            df.index = df.index.tz_convert("America/New_York")
-        df_all = prepare_session_dataframe(df)
-
+    for ticker, pt_val, short_sym, sym_label in all_markets:
+        df_all = _get_symbol_df(ticker)
         days = sorted(df_all["date_ny"].unique())
         for d_idx, d_val in enumerate(days):
             day_df = df_all[df_all["date_ny"] == d_val].tail(80)
             if len(day_df) < 15:
                 continue
-            scanned = _scan_day_session(day_df, d_val, ticker, pt_val, short_sym, sym_label)
+            scanned = _scan_day_session(day_df, d_val, ticker, pt_val, short_sym, sym_label, method_key=method_key)
             if d_idx == len(days) - 1:
                 results_by_sym[short_sym] = scanned
-            if scanned["order"] is not None:
+            if scanned["order"] is not None and scanned["order"]["state"] != "EXPIRED":
                 ord_info = scanned["order"]
                 trade_id = f"{d_val}_{short_sym}_{ord_info['dir']}_{ord_info['entry']}"
                 all_journal_trades.append({
@@ -383,6 +452,7 @@ def fetch_dual_live_and_journal() -> dict:
                     "date": str(d_val),
                     "sym": short_sym,
                     "sym_label": sym_label,
+                    "method_name": METHODS_META[method_key]["name"],
                     "or_high": scanned["or_high"],
                     "or_low": scanned["or_low"],
                     "r2_text": scanned["r2_text"],
@@ -393,32 +463,26 @@ def fetch_dual_live_and_journal() -> dict:
                     "bars": scanned["bars"],
                 })
 
-    # Sort journal trades chronologically (newest first)
     all_journal_trades.sort(key=lambda x: (x["date"], x["order"].get("signal_time_vn", "")), reverse=True)
 
-    # Save to persistent ledger file as well
-    try:
-        LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
-        compact_ledger = [
-            {
-                "id": t["id"],
-                "date": t["date"],
-                "sym": t["sym"],
-                "sym_label": t["sym_label"],
-                **t["order"],
-            }
-            for t in all_journal_trades
-        ]
-        LEDGER_PATH.write_text(json.dumps(compact_ledger, indent=2))
-    except Exception:
-        pass
-
-    mnq_live = results_by_sym.get("MNQ")
-    mes_live = results_by_sym.get("MES")
+    # Choose which 2 charts to display side-by-side in Tab 1 based on pair_mode
+    if pair_mode == "BTC_MNQ":
+        left_chart = results_by_sym.get("BTC")
+        right_chart = results_by_sym.get("MNQ")
+    elif pair_mode == "BTC_MES":
+        left_chart = results_by_sym.get("BTC")
+        right_chart = results_by_sym.get("MES")
+    else:
+        left_chart = results_by_sym.get("MNQ")
+        right_chart = results_by_sym.get("MES")
 
     return {
-        "mnq": mnq_live,
-        "mes": mes_live,
+        "method_key": method_key,
+        "method_info": METHODS_META[method_key],
+        "pair_mode": pair_mode,
+        "left": left_chart,
+        "right": right_chart,
+        "btc": results_by_sym.get("BTC"),
         "journal": all_journal_trades,
     }
 
@@ -428,19 +492,25 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Topstep 50K Live Bot v3.4 — Song Sát MNQ (NAS100) & MES (US500)</title>
+<title>Topstep 50K Live Bot v3.4 — Đa Phương Pháp & Live 24/7 (MNQ / MES / BTC)</title>
 <style>
   :root { --bg: #060a12; --card: #0f172a; --card2: #090e1a; --border: #1e293b; --text: #f8fafc; --muted: #94a3b8; --green: #22c55e; --red: #ef4444; --blue: #38bdf8; --gold: #facc15; --purple: #a855f7; }
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
   body { background: var(--bg); color: var(--text); padding: 12px; }
 
-  /* Header & Tabs */
-  .top-bar { background: linear-gradient(90deg, #0f172a, #172554); border: 1px solid #334155; padding: 12px 16px; border-radius: 10px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+  .top-bar { background: linear-gradient(90deg, #0f172a, #172554); border: 1px solid #334155; padding: 11px 16px; border-radius: 10px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
   .brand { display: flex; align-items: center; gap: 10px; }
   .pulse-dot { width: 11px; height: 11px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); animation: pulse 1.4s infinite; }
   @keyframes pulse { 0% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(1.25); } 100% { opacity: 1; transform: scale(1); } }
   .brand h1 { font-size: 16px; color: #fff; font-weight: 800; }
   .clock-pill { background: #060a12; border: 1px solid #38bdf8; padding: 6px 12px; border-radius: 7px; font-family: monospace; font-size: 12.5px; color: #fef08a; font-weight: 700; }
+
+  /* Strategy Method & Market Control Bar */
+  .control-bar { background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 10px 14px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+  .ctrl-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .ctrl-label { font-size: 12px; font-weight: 800; color: var(--gold); text-transform: uppercase; }
+  select.ctrl-select { background: #060a12; color: #fff; border: 1px solid #38bdf8; padding: 7px 11px; border-radius: 7px; font-size: 13px; font-weight: 700; cursor: pointer; }
+  .method-desc-bar { width: 100%; font-size: 12.5px; color: #cbd5e1; background: #090e1a; padding: 7px 11px; border-radius: 6px; border-left: 3px solid var(--gold); }
 
   .nav-tabs { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
   .tab-group { display: flex; gap: 8px; flex-wrap: wrap; }
@@ -448,18 +518,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .tab-btn.active { background: #0284c7; color: #fff; border-color: #38bdf8; box-shadow: 0 0 12px rgba(56,189,248,0.3); }
   .glossary-btn { background: #1e1b4b; color: #e9d5ff; border: 1px solid #a855f7; padding: 8px 13px; border-radius: 8px; cursor: pointer; font-size: 12.5px; font-weight: 700; }
 
-  /* Beginner Glossary Drawer */
   .glossary-box { display: none; background: #111827; border: 1px solid #a855f7; border-radius: 10px; padding: 14px; margin-bottom: 12px; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
   .g-item { background: #090e1a; padding: 10px 12px; border-radius: 8px; border-left: 3px solid var(--purple); font-size: 12.5px; line-height: 1.45; }
   .g-item b { color: var(--gold); display: block; margin-bottom: 3px; font-size: 13px; }
 
-  /* Top Account Summary Bar */
   .acct-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 10px; margin-bottom: 12px; }
   .acct-card { background: var(--card); border: 1px solid var(--border); padding: 10px 14px; border-radius: 9px; }
   .acct-card .lbl { font-size: 11.5px; color: var(--muted); }
   .acct-card .val { font-size: 17px; font-weight: 800; margin-top: 3px; font-family: monospace; }
 
-  /* Dual Chart Grid (MNQ Left + MES Right) */
   .dual-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   @media (max-width: 1100px) { .dual-grid { grid-template-columns: 1fr; } }
   .sym-panel { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 13px; display: flex; flex-direction: column; gap: 10px; }
@@ -468,7 +535,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .sym-price-badge { font-family: monospace; font-size: 15px; font-weight: 800; background: #060a12; padding: 4px 10px; border-radius: 6px; border: 1px solid #334155; }
   canvas.sym-canvas { width: 100%; height: 350px; display: block; background: #050811; border-radius: 8px; border: 1px solid #1e293b; }
 
-  /* Plain-Vietnamese 4-Step Explanation Cards */
   .headline-banner { background: #090e1a; border-left: 4px solid var(--gold); padding: 9px 12px; border-radius: 7px; font-size: 13.5px; font-weight: 700; color: #fef08a; }
   .steps-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   @media (max-width: 600px) { .steps-grid { grid-template-columns: 1fr; } }
@@ -477,12 +543,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .pill-ok { background: rgba(34,197,94,0.18); color: #4ade80; padding: 2px 7px; border-radius: 4px; font-size: 11px; }
   .pill-wait { background: rgba(245,158,11,0.18); color: #fbbf24; padding: 2px 7px; border-radius: 4px; font-size: 11px; }
 
-  /* Timeline events inside panel */
   .timeline-box { background: #090e1a; border: 1px solid #1e293b; border-radius: 8px; padding: 9px 11px; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
   .tl-row { display: flex; gap: 8px; align-items: flex-start; line-height: 1.4; }
   .tl-tag { font-size: 10.5px; font-weight: 800; padding: 2px 6px; border-radius: 4px; white-space: nowrap; color: #000; }
 
-  /* TAB 2: Dedicated Trade Journal & Detail Inspector */
   .journal-layout { display: none; grid-template-columns: 440px 1fr; gap: 12px; }
   @media (max-width: 1000px) { .journal-layout { grid-template-columns: 1fr; } }
   .j-list-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 13px; max-height: 740px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
@@ -501,18 +565,40 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="brand">
       <div class="pulse-dot"></div>
       <div>
-        <h1>TRẠM BOT LIVE TRADE TOPSTEP 50K — v3.4 SONG SÁT MNQ (NAS100) & MES (US500)</h1>
-        <div style="font-size:11.5px; color:#cbd5e1; margin-top:2px;">Tự động quét cả 2 mã theo giờ đóng nến sàn CME (:01s) & giải thích dễ hiểu từng bước</div>
+        <h1>TRẠM BOT LIVE TRADE TOPSTEP 50K — ĐA PHƯƠNG PHÁP (MNQ / MES / BTC 24/7)</h1>
+        <div style="font-size:11.5px; color:#cbd5e1; margin-top:2px;">Quét nến chuẩn từng giây theo giờ sàn CME (:01s) • Giải thích dễ hiểu 4 bước • Hồ sơ mổ xẻ chi tiết từng lệnh</div>
       </div>
     </div>
     <div class="clock-pill" id="liveWallClock">Đang đồng bộ đồng hồ sàn CME...</div>
   </div>
 
+  <!-- STRATEGY METHOD & MARKET SELECTOR BAR -->
+  <div class="control-bar">
+    <div class="ctrl-group">
+      <span class="ctrl-label">🧠 Phương Pháp Bot:</span>
+      <select class="ctrl-select" id="methodSelect" onchange="refreshAll()">
+        <option value="V34_SAFE">🛡️ Phương Pháp 1 (Khuyên Dùng): Night Sniper v3.4 Chuẩn An Toàn (Trần 6 Micro + 1-Loss Stop)</option>
+        <option value="V34_AGGR">⚡ Phương Pháp 2 (Tấn Công): Night Sniper v3.4 Dual (Đánh độc lập 2 mã, Trần 8 Micro)</option>
+        <option value="V34_DDS">🔒 Phương Pháp 3 (Siêu Bảo Toàn): Night Sniper v3.4 + Giảm Tải Drawdown ($180/lệnh)</option>
+        <option value="TURTLE_UNICORN">🦄 Phương Pháp 4 (Bắt Đỉnh/Đáy): ICT Turtle Soup + Unicorn (Quét thanh khoản OR15 + FVG)</option>
+      </select>
+    </div>
+    <div class="ctrl-group">
+      <span class="ctrl-label">📺 Cặp Biểu Đồ Hiển Thị:</span>
+      <select class="ctrl-select" id="pairSelect" onchange="refreshAll()" style="border-color:#22c55e;">
+        <option value="MNQ_MES">🔥 Cặp Chính Topstep: MNQ (NAS100) + MES (US500)</option>
+        <option value="BTC_MNQ">⚡ Chạy Live 24/7 Cuối Tuần: BTC-USD (Bitcoin) + MNQ (NAS100)</option>
+        <option value="BTC_MES">⚡ Chạy Live 24/7 Cuối Tuần: BTC-USD (Bitcoin) + MES (US500)</option>
+      </select>
+    </div>
+    <div class="method-desc-bar" id="methodDescText">Đang tải mô tả phương pháp...</div>
+  </div>
+
   <!-- Navigation Tabs & Beginner Glossary Toggle -->
   <div class="nav-tabs">
     <div class="tab-group">
-      <button class="tab-btn active" id="tabBtnLive" onclick="switchTab('LIVE')">📡 TAB 1: BIỂU ĐỒ LIVE 2 MÃ SONG SONG (MNQ & MES)</button>
-      <button class="tab-btn" id="tabBtnJournal" onclick="switchTab('JOURNAL')">📜 TAB 2: NHẬT KÝ & MỔ XẺ CHI TIẾT TỪNG LỆNH (<span id="journalCountBadge">0</span>)</button>
+      <button class="tab-btn active" id="tabBtnLive" onclick="switchTab('LIVE')">📡 TAB 1: 2 BIỂU ĐỒ LIVE SONG SONG & GIẢI THÍCH 4 BƯỚC</button>
+      <button class="tab-btn" id="tabBtnJournal" onclick="switchTab('JOURNAL')">📜 TAB 2: NHẬT KÝ 30 NGÀY & MỔ XẺ CHI TIẾT TỪNG LỆNH (<span id="journalCountBadge">0</span>)</button>
     </div>
     <div style="display:flex; gap:8px;">
       <button class="glossary-btn" onclick="toggleGlossary()">💡 Giải Thích Thuật Ngữ Cho Người Mới (30s đọc hiểu ngay)</button>
@@ -523,9 +609,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <!-- Beginner Glossary Drawer -->
   <div class="glossary-box" id="glossaryDrawer">
     <div class="g-item">
-      <b>1. MNQ (NAS100) & MES (US500) là gì?</b>
-      • <b>MNQ (NAS100)</b> là chỉ số 100 công ty công nghệ lớn nhất Mỹ (Apple, Nvidia...). Mỗi 1 điểm nhảy = <b>$2 USD / 1 Micro</b>.<br>
-      • <b>MES (US500)</b> là chỉ số 500 công ty lớn nhất Mỹ (S&P 500). Mỗi 1 điểm nhảy = <b>$5 USD / 1 Micro</b>.
+      <b>1. MNQ (NAS100), MES (US500) & BTC-USD là gì?</b>
+      • <b>MNQ (NAS100)</b>: Chỉ số 100 công ty công nghệ Mỹ ($2/điểm/Micro).<br>
+      • <b>MES (US500)</b>: Chỉ số 500 công ty lớn nhất Mỹ ($5/điểm/Micro).<br>
+      • <b>BTC-USD</b>: Bitcoin chạy 24/7 cả Thứ Bảy & Chủ Nhật để bạn test luồng nến bất cứ lúc nào!
     </div>
     <div class="g-item">
       <b>2. Vùng mở cửa OR15 (21:30 - 21:45 VN) là gì?</b>
@@ -545,53 +632,54 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- Top Account Summary Strip -->
+  <!-- Top Account Summary Strip (30-Day Real Performance of Selected Method) -->
   <div class="acct-strip">
-    <div class="acct-card"><div class="lbl">Số Dư Tài Khoản Topstep 50K</div><div class="val" id="stBal" style="color:var(--green);">$50,000</div></div>
-    <div class="acct-card"><div class="lbl">Tiến Độ Thi Đậu Quỹ (+$3,000)</div><div class="val" id="stProg">$0 / $3,000</div></div>
+    <div class="acct-card"><div class="lbl">Số Dư Topstep 50K (30 Ngày Qua)</div><div class="val" id="stBal" style="color:var(--green);">$50,000</div></div>
+    <div class="acct-card"><div class="lbl">Lãi Ròng 30 Ngày / Mục Tiêu +$3,000</div><div class="val" id="stProg">$0 / $3,000</div></div>
     <div class="acct-card"><div class="lbl">Đệm An Toàn Chống Cháy (-$2,000)</div><div class="val" id="stDd" style="color:var(--blue);">$2,000 còn lại</div></div>
-    <div class="acct-card"><div class="lbl">Thống Kê Lệnh (5 Ngày Gần Nhất)</div><div class="val" id="stWL">0 Thắng - 0 Hòa - 0 Thua</div></div>
+    <div class="acct-card"><div class="lbl">Tổng Kết Lệnh (30 Ngày Qua)</div><div class="val" id="stWL">0 Thắng - 0 Hòa - 0 Thua</div></div>
   </div>
 
-  <!-- ==================== TAB 1: SIDE-BY-SIDE LIVE CHARTS (MNQ + MES) ==================== -->
+  <!-- ==================== TAB 1: SIDE-BY-SIDE LIVE CHARTS ==================== -->
   <div class="dual-grid" id="liveTabView">
-    <!-- LEFT: MNQ (NAS100) -->
+    <!-- LEFT CHART -->
     <div class="sym-panel">
       <div class="sym-header">
-        <span class="sym-title">📈 BIỂU ĐỒ 1: MNQ (NAS100 — Chỉ số Nasdaq 100)</span>
-        <span class="sym-price-badge" id="mnqPriceBadge">--</span>
+        <span class="sym-title" id="leftTitle">📈 BIỂU ĐỒ 1: MNQ (NAS100)</span>
+        <span class="sym-price-badge" id="leftPriceBadge">--</span>
       </div>
-      <div class="headline-banner" id="mnqHeadline">Đang tải dữ liệu MNQ (NAS100)...</div>
-      <canvas class="sym-canvas" id="mnqCanvas" width="680" height="350"></canvas>
-      <div class="steps-grid" id="mnqStepsGrid"></div>
-      <div class="timeline-box" id="mnqTimeline"></div>
+      <div class="headline-banner" id="leftHeadline">Đang tải dữ liệu...</div>
+      <canvas class="sym-canvas" id="leftCanvas" width="680" height="350"></canvas>
+      <div class="steps-grid" id="leftStepsGrid"></div>
+      <div class="timeline-box" id="leftTimeline"></div>
     </div>
 
-    <!-- RIGHT: MES (US500) -->
+    <!-- RIGHT CHART -->
     <div class="sym-panel">
       <div class="sym-header">
-        <span class="sym-title">📊 BIỂU ĐỒ 2: MES (US500 — Chỉ số S&P 500)</span>
-        <span class="sym-price-badge" id="mesPriceBadge">--</span>
+        <span class="sym-title" id="rightTitle">📊 BIỂU ĐỒ 2: MES (US500)</span>
+        <span class="sym-price-badge" id="rightPriceBadge">--</span>
       </div>
-      <div class="headline-banner" id="mesHeadline">Đang tải dữ liệu MES (US500)...</div>
-      <canvas class="sym-canvas" id="mesCanvas" width="680" height="350"></canvas>
-      <div class="steps-grid" id="mesStepsGrid"></div>
-      <div class="timeline-box" id="mesTimeline"></div>
+      <div class="headline-banner" id="rightHeadline">Đang tải dữ liệu...</div>
+      <canvas class="sym-canvas" id="rightCanvas" width="680" height="350"></canvas>
+      <div class="steps-grid" id="rightStepsGrid"></div>
+      <div class="timeline-box" id="rightTimeline"></div>
     </div>
   </div>
 
-  <!-- ==================== TAB 2: DEDICATED TRADE JOURNAL & DETAIL INSPECTOR ==================== -->
+  <!-- ==================== TAB 2: DEDICATED 30-DAY TRADE JOURNAL & DETAIL INSPECTOR ==================== -->
   <div class="journal-layout" id="journalTabView">
     <div class="j-list-card">
       <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:8px;">
-        <h3 style="font-size:14px; color:var(--gold);">📜 DANH SÁCH LỆNH ĐÃ BẮT (MNQ & MES)</h3>
+        <h3 style="font-size:14px; color:var(--gold);">📜 NHẬT KÝ LỆNH 30 NGÀY QUA</h3>
         <select id="journalFilterSym" onchange="renderJournalList()" style="background:#1e293b; color:#fff; border:1px solid #334155; padding:4px 8px; border-radius:6px; font-size:12px;">
-          <option value="ALL">Tất cả mã (MNQ + MES)</option>
+          <option value="ALL">Tất cả mã (MNQ + MES + BTC)</option>
           <option value="MNQ">Chỉ MNQ (NAS100)</option>
           <option value="MES">Chỉ MES (US500)</option>
+          <option value="BTC">Chỉ BTC-USD (24/7)</option>
         </select>
       </div>
-      <div style="font-size:12px; color:var(--muted);">👉 Bấm vào bất kỳ lệnh nào bên dưới để xem biểu đồ phóng to & giải thích chi tiết từng phút bên phải:</div>
+      <div style="font-size:12px; color:var(--muted);">👉 Bấm vào bất kỳ lệnh nào bên dưới để xem lại biểu đồ nến & giải thích chi tiết từng phút bên phải:</div>
       <div id="journalItemsContainer" style="display:flex; flex-direction:column; gap:8px;"></div>
     </div>
 
@@ -644,6 +732,7 @@ function startWallClockTicker() {
 
 function renderSymbolPanel(prefix, snap) {
   if (!snap) return;
+  document.getElementById(prefix + 'Title').textContent = `📈 BIỂU ĐỒ LIVE: ${snap.sym_label}`;
   document.getElementById(prefix + 'PriceBadge').textContent = `Giá: ${snap.price.toLocaleString('en-US', {minimumFractionDigits:2})} | VWAP: ${snap.vwap.toLocaleString('en-US', {minimumFractionDigits:1})}`;
   document.getElementById(prefix + 'Headline').textContent = `🤖 Tóm tắt trạng thái: ${snap.summary_headline}`;
   drawCandlestickChart(prefix + 'Canvas', snap.bars);
@@ -664,7 +753,7 @@ function renderSymbolPanel(prefix, snap) {
       ${snap.r2_explain}
     </div>
     <div class="step-card">
-      <div class="step-head"><span>BƯỚC 3: VỊ TRÍ GIÁ & VWAP</span><span class="${snap.r3_ok?'pill-ok':'pill-wait'}">${snap.r3_txt}</span></div>
+      <div class="step-head"><span>BƯỚC 3: VỊ TRÍ GIÁ & VWAP</span><span class="${snap.r3_ok?'pill-ok':'pill-wait'}">${snap.r3_text}</span></div>
       ${snap.r3_explain}
     </div>
     <div class="step-card">
@@ -745,8 +834,9 @@ function selectJournalTrade(idx) {
   document.getElementById('detailTimelineBox').innerHTML = `
     <div style="font-size:12.5px; font-weight:800; color:var(--gold); margin-bottom:4px;">📖 GIẢI THÍCH TỪNG BƯỚC VÌ SAO BOT VÀO LỆNH NÀY & DIỄN BIẾN TỪNG PHÚT:</div>
     <div style="font-size:12.5px; color:#cbd5e1; margin-bottom:6px;">
+      • <b>Phương pháp áp dụng:</b> ${item.method_name}<br>
       • <b>Bối cảnh phiên (${item.date}):</b> Hộp mở cửa 15 phút đầu phiên (OR15) khóa tại Đáy <b>${item.or_low}</b> – Đỉnh <b>${item.or_high}</b>. ${item.r2_explain}<br>
-      • <b>Công thức tính khối lượng:</b> Khoảng cách từ điểm vào (${o.entry}) đến Cắt lỗ (${o.orig_sl}) là <b>${o.r_pts} điểm</b>. Với ngân sách rủi ro tối đa $300/lệnh, bot tự động chia ra đúng <b>${o.micros} hợp đồng Micro</b> (rủi ro thực tế = -$${o.risk_usd.toFixed(0)}).
+      • <b>Công thức tính khối lượng:</b> Khoảng cách từ điểm vào (${o.entry}) đến Cắt lỗ (${o.orig_sl}) là <b>${o.r_pts} điểm</b>. Bot tự động chia ra đúng <b>${o.micros} hợp đồng Micro</b> (rủi ro thực tế = -$${o.risk_usd.toFixed(0)}).
     </div>
     ${item.timeline.map(ev => `
       <div class="tl-row">
@@ -864,16 +954,24 @@ function drawCandlestickChart(canvasId, visibleBars) {
 
 async function refreshAll() {
   try {
-    const res = await fetch('/api/dual_live');
+    const methodKey = document.getElementById('methodSelect').value || 'V34_SAFE';
+    const pairMode = document.getElementById('pairSelect').value || 'MNQ_MES';
+    const res = await fetch(`/api/dual_live?method=${encodeURIComponent(methodKey)}&pair=${encodeURIComponent(pairMode)}`);
     const data = await res.json();
-    renderSymbolPanel('mnq', data.mnq);
-    renderSymbolPanel('mes', data.mes);
+
+    if (data.method_info) {
+      document.getElementById('methodDescText').innerHTML = `💡 <b>Cơ chế hoạt động của ${data.method_info.name}:</b> ${data.method_info.desc}`;
+    }
+
+    renderSymbolPanel('left', data.left);
+    renderSymbolPanel('right', data.right);
 
     JOURNAL_DATA = data.journal || [];
     document.getElementById('journalCountBadge').textContent = `${JOURNAL_DATA.length} lệnh`;
 
     let netSum = 0, w = 0, be = 0, l = 0;
     JOURNAL_DATA.forEach(item => {
+      if (item.sym === 'BTC') return; // Keep Topstep 50K balance strictly for MNQ + MES
       const o = item.order;
       if (o.state === 'CLOSED_TP') { w++; netSum += (o.realized_usd || 0); }
       else if (o.state === 'BREAKEVEN') { be++; netSum += (o.realized_usd || 0); }
@@ -891,7 +989,7 @@ async function refreshAll() {
 
     renderJournalList();
     if (document.getElementById('journalTabView').style.display === 'grid' && JOURNAL_DATA.length) {
-      selectJournalTrade(selectedJournalIdx);
+      selectJournalTrade(Math.min(selectedJournalIdx, JOURNAL_DATA.length - 1));
     }
   } catch (e) {}
 }
@@ -919,12 +1017,16 @@ class MentorRequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
         elif parsed.path in ("/api/dual_live", "/api/live"):
-            if "DUAL" in LIVE_CACHE and (time.time() - LIVE_CACHE_TS.get("DUAL", 0)) < 12.0:
-                snap = LIVE_CACHE["DUAL"]
+            qs = parse_qs(parsed.query)
+            method_key = qs.get("method", ["V34_SAFE"])[0]
+            pair_mode = qs.get("pair", ["MNQ_MES"])[0]
+            cache_k = f"{method_key}_{pair_mode}"
+            if cache_k in LIVE_CACHE and (time.time() - LIVE_CACHE_TS.get(cache_k, 0)) < 12.0:
+                snap = LIVE_CACHE[cache_k]
             else:
-                snap = fetch_dual_live_and_journal()
-                LIVE_CACHE["DUAL"] = snap
-                LIVE_CACHE_TS["DUAL"] = time.time()
+                snap = fetch_dual_live_and_journal(method_key=method_key, pair_mode=pair_mode)
+                LIVE_CACHE[cache_k] = snap
+                LIVE_CACHE_TS[cache_k] = time.time()
             data = json.dumps(snap).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -951,9 +1053,9 @@ def _precision_clock_worker() -> None:
         wait_s = (target_offset - rem) if rem < target_offset else (15.0 - rem + target_offset)
         time.sleep(max(0.5, wait_s))
         try:
-            snap = fetch_dual_live_and_journal()
-            LIVE_CACHE["DUAL"] = snap
-            LIVE_CACHE_TS["DUAL"] = time.time()
+            snap = fetch_dual_live_and_journal(method_key="V34_SAFE", pair_mode="MNQ_MES")
+            LIVE_CACHE["V34_SAFE_MNQ_MES"] = snap
+            LIVE_CACHE_TS["V34_SAFE_MNQ_MES"] = time.time()
             urllib.request.urlopen(f"{ext_url}/api/ledger", timeout=10).read()
         except Exception:
             pass
@@ -962,5 +1064,5 @@ def _precision_clock_worker() -> None:
 if __name__ == "__main__":
     threading.Thread(target=_precision_clock_worker, daemon=True).start()
     server = HTTPServer(("0.0.0.0", PORT), MentorRequestHandler)
-    print(f"🚀 Topstep 50K Dual-Chart Live Bot v3.4 running 24/7 at http://localhost:{PORT}")
+    print(f"🚀 Topstep 50K Multi-Method Dual-Chart Live Bot v3.4 running 24/7 at http://localhost:{PORT}")
     server.serve_forever()

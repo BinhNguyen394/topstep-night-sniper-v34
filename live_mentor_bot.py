@@ -215,6 +215,19 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "color": "#22c55e",
                             "text": f"Giá chạm đích Chốt lời {active_order['tp']:,.2f}! Đút túi +${active_order['realized_usd']:.0f} USD!",
                         })
+                    elif not is_247 and hm >= 1545:
+                        active_order["exit_idx"] = i
+                        active_order["exit_time_vn"] = t_vn_bar
+                        pts_eod = (c - active_order["entry"]) if active_order["dir"] == "LONG" else (active_order["entry"] - c)
+                        pnl_eod = round(pts_eod * pt_val * active_order["micros"] - active_order["micros"] * 2.20, 2)
+                        active_order["realized_usd"] = pnl_eod
+                        active_order["state"] = "CLOSED_TP" if pnl_eod > 25.0 else ("CLOSED_SL" if pnl_eod < -25.0 else "BREAKEVEN")
+                        timeline_events.append({
+                            "time_vn": t_vn_bar,
+                            "tag": "ĐÓNG CUỐI PHIÊN (EOD)",
+                            "color": "#38bdf8",
+                            "text": f"Tới 03:45 sáng VN (15:45 NY trước giờ đóng cửa sàn CME), bot tự động tất toán lệnh tại {c:,.2f} ({pnl_eod:+.0f} USD).",
+                        })
                 else:
                     if not active_order.get("be_moved") and (active_order["entry"] - l) >= 1.3 * init_r:
                         active_order["sl"] = round(active_order["entry"] - be_offset, 2)
@@ -257,6 +270,19 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "tag": "CHỐT LỜI (+2R)",
                             "color": "#22c55e",
                             "text": f"Giá chạm đích Chốt lời {active_order['tp']:,.2f}! Đút túi +${active_order['realized_usd']:.0f} USD!",
+                        })
+                    elif not is_247 and hm >= 1545:
+                        active_order["exit_idx"] = i
+                        active_order["exit_time_vn"] = t_vn_bar
+                        pts_eod = (c - active_order["entry"]) if active_order["dir"] == "LONG" else (active_order["entry"] - c)
+                        pnl_eod = round(pts_eod * pt_val * active_order["micros"] - active_order["micros"] * 2.20, 2)
+                        active_order["realized_usd"] = pnl_eod
+                        active_order["state"] = "CLOSED_TP" if pnl_eod > 25.0 else ("CLOSED_SL" if pnl_eod < -25.0 else "BREAKEVEN")
+                        timeline_events.append({
+                            "time_vn": t_vn_bar,
+                            "tag": "ĐÓNG CUỐI PHIÊN (EOD)",
+                            "color": "#38bdf8",
+                            "text": f"Tới 03:45 sáng VN (15:45 NY trước giờ đóng cửa sàn CME), bot tự động tất toán lệnh tại {c:,.2f} ({pnl_eod:+.0f} USD).",
                         })
 
         if active_order is None and in_window and not holiday_block and (atr >= 0.85 * atr_slow or is_247):
@@ -437,10 +463,19 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
         df_all = _get_symbol_df(ticker)
         days = sorted(df_all["date_ny"].unique())
         for d_idx, d_val in enumerate(days):
-            day_df = df_all[df_all["date_ny"] == d_val].tail(80)
-            if len(day_df) < 15:
-                continue
+            full_day = df_all[df_all["date_ny"] == d_val]
+            if "BTC" in ticker:
+                day_df = full_day[(full_day["hhmm"] >= 900) & (full_day["hhmm"] <= 1600)]
+                if len(day_df) < 15:
+                    day_df = full_day.tail(75)
+            else:
+                day_df = full_day[(full_day["hhmm"] >= 900) & (full_day["hhmm"] <= 1600)]
+                if len(day_df) < 12:
+                    continue
             scanned = _scan_day_session(day_df, d_val, ticker, pt_val, short_sym, sym_label, method_key=method_key)
+            # If it is a past completed day and order is still PENDING, mark it EXPIRED
+            if d_idx < len(days) - 1 and scanned["order"] is not None and scanned["order"]["state"] == "PENDING":
+                scanned["order"]["state"] = "EXPIRED"
             if d_idx == len(days) - 1:
                 results_by_sym[short_sym] = scanned
             if scanned["order"] is not None and scanned["order"]["state"] != "EXPIRED":
@@ -672,7 +707,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="j-list-card">
       <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:8px;">
         <h3 style="font-size:14px; color:var(--gold);">📜 NHẬT KÝ LỆNH 30 NGÀY QUA</h3>
-        <select id="journalFilterSym" onchange="renderJournalList()" style="background:#1e293b; color:#fff; border:1px solid #334155; padding:4px 8px; border-radius:6px; font-size:12px;">
+        <select id="journalFilterSym" onchange="updateStatsAndJournal()" style="background:#1e293b; color:#fff; border:1px solid #334155; padding:4px 8px; border-radius:6px; font-size:12px;">
+          <option value="TOPSTEP">Cặp Quỹ Topstep (MNQ + MES)</option>
           <option value="ALL">Tất cả mã (MNQ + MES + BTC)</option>
           <option value="MNQ">Chỉ MNQ (NAS100)</option>
           <option value="MES">Chỉ MES (US500)</option>
@@ -776,10 +812,43 @@ function renderSymbolPanel(prefix, snap) {
   }
 }
 
+function getFilteredJournal() {
+  const filterSym = document.getElementById('journalFilterSym').value || 'TOPSTEP';
+  return JOURNAL_DATA.map((item, idx) => ({item, idx})).filter(x => {
+    if (filterSym === 'TOPSTEP') return x.item.sym === 'MNQ' || x.item.sym === 'MES';
+    if (filterSym === 'ALL') return true;
+    return x.item.sym === filterSym;
+  });
+}
+
+function updateStatsAndJournal() {
+  const filtered = getFilteredJournal();
+  document.getElementById('journalCountBadge').textContent = `${filtered.length} lệnh`;
+
+  let netSum = 0, w = 0, be = 0, l = 0, openCnt = 0;
+  filtered.forEach(({item}) => {
+    const o = item.order;
+    if (o.state === 'CLOSED_TP') { w++; netSum += (o.realized_usd || 0); }
+    else if (o.state === 'BREAKEVEN') { be++; netSum += (o.realized_usd || 0); }
+    else if (o.state === 'CLOSED_SL') { l++; netSum += (o.realized_usd || 0); }
+    else if (o.state === 'OPEN') { openCnt++; netSum += (o.floating_usd || 0); }
+  });
+
+  const curBal = 50000 + netSum;
+  const ddRem = Math.max(0, 2000 + Math.min(0, netSum));
+  document.getElementById('stBal').textContent = `$${curBal.toLocaleString('en-US', {maximumFractionDigits:0})}`;
+  document.getElementById('stBal').style.color = netSum >= 0 ? '#4ade80' : '#f87171';
+  document.getElementById('stProg').textContent = `${netSum>=0?'+':''}$${netSum.toFixed(0)} / $3,000`;
+  document.getElementById('stDd').textContent = `$${ddRem.toFixed(0)} an toàn`;
+  const openSuffix = openCnt > 0 ? ` - ${openCnt} Đang chạy` : '';
+  document.getElementById('stWL').textContent = `${w} Thắng - ${be} Hòa - ${l} Thua${openSuffix} (= ${filtered.length} lệnh)`;
+
+  renderJournalList();
+}
+
 function renderJournalList() {
-  const filterSym = document.getElementById('journalFilterSym').value;
   const container = document.getElementById('journalItemsContainer');
-  const filtered = JOURNAL_DATA.map((item, idx) => ({item, idx})).filter(x => filterSym === 'ALL' || x.item.sym === filterSym);
+  const filtered = getFilteredJournal();
 
   if (!filtered.length) {
     container.innerHTML = `<div style="color:var(--muted); font-size:13px;">Chưa có lệnh nào khớp bộ lọc.</div>`;
@@ -967,29 +1036,17 @@ async function refreshAll() {
     renderSymbolPanel('right', data.right);
 
     JOURNAL_DATA = data.journal || [];
-    document.getElementById('journalCountBadge').textContent = `${JOURNAL_DATA.length} lệnh`;
-
-    let netSum = 0, w = 0, be = 0, l = 0;
-    JOURNAL_DATA.forEach(item => {
-      if (item.sym === 'BTC') return; // Keep Topstep 50K balance strictly for MNQ + MES
-      const o = item.order;
-      if (o.state === 'CLOSED_TP') { w++; netSum += (o.realized_usd || 0); }
-      else if (o.state === 'BREAKEVEN') { be++; netSum += (o.realized_usd || 0); }
-      else if (o.state === 'CLOSED_SL') { l++; netSum += (o.realized_usd || 0); }
-      else if (o.state === 'OPEN') { netSum += (o.floating_usd || 0); }
-    });
-
-    const curBal = 50000 + netSum;
-    const ddRem = Math.max(0, 2000 + Math.min(0, netSum));
-    document.getElementById('stBal').textContent = `$${curBal.toLocaleString('en-US', {maximumFractionDigits:0})}`;
-    document.getElementById('stBal').style.color = netSum >= 0 ? '#4ade80' : '#f87171';
-    document.getElementById('stProg').textContent = `${netSum>=0?'+':''}$${netSum.toFixed(0)} / $3,000`;
-    document.getElementById('stDd').textContent = `$${ddRem.toFixed(0)} an toàn`;
-    document.getElementById('stWL').textContent = `${w} Thắng - ${be} Hòa - ${l} Thua`;
-
-    renderJournalList();
-    if (document.getElementById('journalTabView').style.display === 'grid' && JOURNAL_DATA.length) {
-      selectJournalTrade(Math.min(selectedJournalIdx, JOURNAL_DATA.length - 1));
+    // Automatically align journal filter if user switched to BTC pair
+    if (pairMode.startsWith('BTC')) {
+      document.getElementById('journalFilterSym').value = 'ALL';
+    } else if (document.getElementById('journalFilterSym').value === 'ALL') {
+      document.getElementById('journalFilterSym').value = 'TOPSTEP';
+    }
+    updateStatsAndJournal();
+    const filtered = getFilteredJournal();
+    if (document.getElementById('journalTabView').style.display === 'grid' && filtered.length) {
+      const validIdx = filtered.some(f => f.idx === selectedJournalIdx) ? selectedJournalIdx : filtered[0].idx;
+      selectJournalTrade(validIdx);
     }
   } catch (e) {}
 }

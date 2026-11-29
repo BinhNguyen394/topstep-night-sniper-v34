@@ -1,0 +1,273 @@
+//@version=6
+strategy("Topstep 50K Auto-Bot v3.4 (Night Sniper OR15 + FVG)", overlay=true, initial_capital=50000, default_qty_type=strategy.fixed, default_qty_value=1, commission_type=strategy.commission.cash_per_contract, commission_value=0.55, slippage=1, margin_long=0.5, margin_short=0.5, max_boxes_count=200, max_lines_count=200, max_labels_count=200, calc_on_every_tick=false)
+
+// 1. CAI DAT CHIEN LUOC & QUAN TRI VON TOPSTEP 50K (v3.4 - CHUAN 100K NEN)
+grpMode = "1. Che do Chien Luoc (Strategy Mode)"
+rrRatio      = input.float(2.0, "Ty le Chot Loi R:R (Target)", minval=1.0, maxval=5.0, step=0.25, group=grpMode)
+useBreakeven = input.bool(true, "Khien Bao Ve Hoa Von (Smart Breakeven @ +1.3R)", group=grpMode)
+beTriggerR   = input.float(1.3, "Moc Keo SL Ve Hoa Von (+R)", minval=0.5, maxval=2.5, step=0.1, group=grpMode)
+limitExpiry  = input.int(10, "So nen cho khop Limit FVG toi da (50 phut)", minval=3, maxval=20, group=grpMode)
+
+grpTopstep = "2. Quan Tri Rui Ro & Sang So Tu Dong Topstep 50K"
+baseRiskUsd     = input.float(300.0, "Rui Ro Co Dinh ($ / lenh)", minval=50.0, maxval=1000.0, step=25.0, group=grpTopstep)
+stopOnFirstLoss = input.bool(true, "[KHIEN] 1-Loss Stop: Dung ca ngay khi 1 lenh bi SL (-1R)", group=grpTopstep)
+useAutoGear     = input.bool(false, "Tu Dong Sang So 3 Cap ($200 -> $300 -> $450)", group=grpTopstep)
+gear2RiskUsd    = input.float(300.0, "Rui Ro Cap 2 khi lai >= $1,500 ($ / lenh)", minval=50.0, maxval=1000.0, step=25.0, group=grpTopstep)
+gear3RiskUsd    = input.float(450.0, "Rui Ro Cap 3 khi lai >= $3,000 ($ / lenh)", minval=50.0, maxval=1200.0, step=25.0, group=grpTopstep)
+maxMicros       = input.int(6, "Gioi Han Toi Da Hop Dong Micro (Chuan An Toan = 6 Micro)", minval=1, maxval=50, group=grpTopstep)
+pdllUsd         = input.float(600.0, "Cau Chi Cat Lo Ngay PDLL (-$)", minval=100.0, maxval=1500.0, step=50.0, group=grpTopstep)
+dailyCapUsd     = input.float(1200.0, "Khoa Lai Ngay Chong Luat 50% Consistency (+$)", minval=300.0, maxval=3000.0, step=100.0, group=grpTopstep)
+maxTradesDay    = input.int(2, "So Lenh Toi Da Moi Ngay", minval=1, maxval=5, group=grpTopstep)
+
+grpStruct = "3. Thong So Cau Truc ICT"
+atrLen     = input.int(14, "ATR Length", minval=5, maxval=50, group=grpStruct)
+minFvgAtr  = input.float(0.12, "Do rong FVG toi thieu (x ATR)", minval=0.05, maxval=1.0, step=0.02, group=grpStruct)
+
+// Quy doi Point Value giua Micro Futures (MNQ=$2/pt) va CFD (FXCM NAS100=$1/pt)
+isEs = str.contains(syminfo.ticker, "ES") or str.contains(syminfo.ticker, "US500") or str.contains(syminfo.ticker, "SPX")
+isGc = str.contains(syminfo.ticker, "GC") or str.contains(syminfo.ticker, "XAU")
+topstepMicroPtVal = isEs ? 5.0 : (isGc ? 10.0 : 2.0)
+tvChartPtVal      = math.max(nz(syminfo.pointvalue, 1.0), 0.1)
+cfdMultiplier     = math.max(1.0, math.round(topstepMicroPtVal / tvChartPtVal))
+
+// 2. KHUNG GIO KILLZONE MY & HANH LANG OR15 (America/New_York)
+inOr15       = not na(time(timeframe.period, "0930-0945", "America/New_York"))
+inNightSnip  = not na(time(timeframe.period, "0945-1230", "America/New_York"))
+inEodFlatten = not na(time(timeframe.period, "1545-1600", "America/New_York"))
+
+nyDay    = dayofmonth(time, "America/New_York")
+newNyDay = na(nyDay[1]) or nyDay != nyDay[1]
+
+var float dayStartProfit = 0.0
+var int   tradesToday    = 0
+var int   lastPosSign    = 0
+var int   pendingBar     = na
+
+if newNyDay
+    dayStartProfit := strategy.netprofit
+    tradesToday    := 0
+    pendingBar     := na
+    strategy.cancel_all()
+
+// Khi lenh Limit da khop -> Xoa trang thai pendingBar va tang dem so lenh trong ngay
+int curPosSign = strategy.position_size > 0 ? 1 : (strategy.position_size < 0 ? -1 : 0)
+if curPosSign != 0 and lastPosSign == 0
+    tradesToday += 1
+    pendingBar  := na
+lastPosSign := curPosSign
+
+// Huy lenh Limit cho neu qua limitExpiry nen (50 phut) ma gia khong hoi ve hop FVG
+if strategy.position_size == 0 and not na(pendingBar) and (bar_index - pendingBar >= limitExpiry)
+    strategy.cancel_all()
+    pendingBar := na
+
+float todayPnl = strategy.netprofit - dayStartProfit + strategy.openprofit
+bool pdllHit   = todayPnl <= -pdllUsd
+bool capHit    = todayPnl >= dailyCapUsd
+
+var bool lostToday = false
+if newNyDay
+    lostToday := false
+if strategy.closedtrades > strategy.closedtrades[1]
+    if strategy.closedtrades.profit(strategy.closedtrades - 1) < -50.0
+        lostToday := true
+
+bool dayLocked = pdllHit or capHit or (tradesToday >= maxTradesDay) or (stopOnFirstLoss and lostToday)
+
+// Quet hanh lang 15 phut dau phien My (09:30 - 09:45 NY = 21:30 - 21:45 VN)
+var float or15High = na
+var float or15Low  = na
+if newNyDay
+    or15High := na
+    or15Low  := na
+if inOr15 and not inOr15[1]
+    or15High := high
+    or15Low  := low
+else if inOr15
+    or15High := math.max(nz(or15High, high), high)
+    or15Low  := math.min(nz(or15Low, low), low)
+
+pOrH = plot(inNightSnip and not na(or15High) ? or15High : na, "Vach Xanh OR15 High (21:45 VN)", color=color.new(color.lime, 10), style=plot.style_linebr, linewidth=2)
+pOrL = plot(inNightSnip and not na(or15Low)  ? or15Low  : na, "Vach Do OR15 Low (21:45 VN)",  color=color.new(color.red, 10),  style=plot.style_linebr, linewidth=2)
+fill(pOrH, pOrL, color=color.new(color.yellow, 93), title="Hanh Lang OR15")
+
+bgcolor(inNightSnip ? color.new(color.blue, 92) : inOr15 ? color.new(color.yellow, 90) : na, title="Nen Ca Toi VN (21:45-00:30)")
+
+// 3. CHI BAO XU HUONG: SESSION VWAP & EMA 20/60/200/600
+atr      = ta.atr(atrLen)
+atrSlow  = ta.atr(288)
+mCur     = month(time, "America/New_York")
+dCur     = dayofmonth(time, "America/New_York")
+holidayBlock = (mCur == 12 and dCur >= 12) or (mCur == 1 and dCur <= 18)
+activeVolOk  = (atr >= 0.85 * atrSlow) and not holidayBlock
+sessVwap = ta.vwap(hlc3)
+emaFast  = ta.ema(close, 20)
+emaSlow  = ta.ema(close, 60)
+ema200   = ta.ema(close, 200)
+ema600   = ta.ema(close, 600)
+
+plot(sessVwap, "Session VWAP", color=color.new(color.orange, 10), linewidth=2)
+plot(ema200, "EMA 200 (Trend)", color=color.new(color.aqua, 40), linewidth=1)
+
+// 4. PHAT HIEN FVG & NIGHT SNIPER OR15 (CHUAN 4 QUY TAC)
+bullFVG = low > high[2] and (low - high[2]) >= minFvgAtr * atr[1]
+bearFVG = high < low[2] and (low[2] - high) >= minFvgAtr * atr[1]
+
+float curNetProfit = strategy.netprofit
+float activeRiskUsd = not useAutoGear ? baseRiskUsd : (curNetProfit >= 3000.0 ? gear3RiskUsd : (curNetProfit >= 1500.0 ? gear2RiskUsd : baseRiskUsd))
+string activeGearName = not useAutoGear ? "Co dinh ($" + str.tostring(baseRiskUsd, "#") + ")" : (curNetProfit >= 3000.0 ? "CAP 3 ($" + str.tostring(gear3RiskUsd, "#") + ")" : (curNetProfit >= 1500.0 ? "CAP 2 ($" + str.tostring(gear2RiskUsd, "#") + ")" : "CAP 1 ($" + str.tostring(baseRiskUsd, "#") + ")"))
+
+var float lastEntry     = na
+var float lastSLPrice   = na
+var float lastBEPrice   = na
+var float lastTPPrice   = na
+var string lastSetupName = "Dang rinh moi..."
+var string lastDir      = "-"
+var int   lastMicros    = 0
+
+var float activeEntry   = na
+var float activeSL      = na
+var float activeTP      = na
+var float activeBETrig  = na
+var bool  beMoved       = false
+
+bool trendBullOk = activeVolOk and close > sessVwap and ema200 >= ema600 and emaFast >= emaSlow
+bool trendBearOk = activeVolOk and close < sessVwap and ema200 <= ema600 and emaFast <= emaSlow
+
+bool or15BullBreak = not na(or15High) and close > or15High
+bool or15BearBreak = not na(or15Low)  and close < or15Low
+
+bool nightBullSignal = inNightSnip and or15BullBreak and trendBullOk and bullFVG
+bool nightBearSignal = inNightSnip and or15BearBreak and trendBearOk and bearFVG
+
+// 5. DAT LENH LIMIT TAI MEP HOP FVG (KHONG DE LENH CHO CU, KHONG KICH HOAT BE SAI TREN NEN KHOP)
+bool canPlaceNewOrder = strategy.position_size == 0 and na(pendingBar) and not dayLocked
+
+if nightBullSignal and canPlaceNewOrder
+    float sigEnt = low
+    float sigStp = math.min(high[2], ta.lowest(low, 4)) - 0.15 * atr
+    float sigRsk = sigEnt - sigStp
+    if sigRsk >= 0.35 * atr and sigRsk <= 2.2 * atr
+        float riskPerMicro = sigRsk * topstepMicroPtVal + 2.20
+        int qtyMicros = math.min(maxMicros, math.max(1, int(math.floor(activeRiskUsd / riskPerMicro))))
+        int tvQty     = int(math.round(qtyMicros * cfdMultiplier))
+        float sigBE   = sigEnt + beTriggerR * sigRsk
+        float sigTP   = sigEnt + rrRatio * sigRsk
+
+        activeEntry  := sigEnt
+        activeSL     := sigStp
+        activeTP     := sigTP
+        activeBETrig := sigBE
+        beMoved      := false
+        pendingBar   := bar_index
+
+        lastEntry     := sigEnt
+        lastSLPrice   := sigStp
+        lastBEPrice   := sigBE
+        lastTPPrice   := sigTP
+        lastSetupName := "OR15+FVG LIMIT"
+        lastDir       := "LONG"
+        lastMicros    := qtyMicros
+
+        strategy.entry("LONG", strategy.long, qty=tvQty, limit=sigEnt, comment="LONG " + str.tostring(qtyMicros) + "M")
+        strategy.exit("EXIT_LONG", from_entry="LONG", stop=activeSL, limit=activeTP, comment="TP/SL")
+        alert("🔥 [TOPSTEP v3.4] BUY LIMIT " + str.tostring(qtyMicros) + " Micro " + syminfo.ticker + " @ " + str.tostring(sigEnt, format.mintick) + " | SL: " + str.tostring(sigStp, format.mintick) + " | BE(+1.3R): " + str.tostring(sigBE, format.mintick) + " | TP(+2R): " + str.tostring(sigTP, format.mintick), alert.freq_once_per_bar_close)
+
+        box.new(bar_index - 2, low, bar_index + 10, high[2], border_color=color.new(color.lime, 10), bgcolor=color.new(color.lime, 78), text="BUY LIMIT " + str.tostring(qtyMicros) + "M", text_color=color.white, text_size=size.tiny)
+        line.new(bar_index, sigStp, bar_index + 10, sigStp, color=color.red, style=line.style_dashed)
+        line.new(bar_index, sigBE,  bar_index + 10, sigBE,  color=color.yellow, style=line.style_dotted)
+        line.new(bar_index, sigTP,  bar_index + 10, sigTP,  color=color.lime, style=line.style_dashed)
+
+if nightBearSignal and canPlaceNewOrder
+    float sigEnt = high
+    float sigStp = math.max(low[2], ta.highest(high, 4)) + 0.15 * atr
+    float sigRsk = sigStp - sigEnt
+    if sigRsk >= 0.35 * atr and sigRsk <= 2.2 * atr
+        float riskPerMicro = sigRsk * topstepMicroPtVal + 2.20
+        int qtyMicros = math.min(maxMicros, math.max(1, int(math.floor(activeRiskUsd / riskPerMicro))))
+        int tvQty     = int(math.round(qtyMicros * cfdMultiplier))
+        float sigBE   = sigEnt - beTriggerR * sigRsk
+        float sigTP   = sigEnt - rrRatio * sigRsk
+
+        activeEntry  := sigEnt
+        activeSL     := sigStp
+        activeTP     := sigTP
+        activeBETrig := sigBE
+        beMoved      := false
+        pendingBar   := bar_index
+
+        lastEntry     := sigEnt
+        lastSLPrice   := sigStp
+        lastBEPrice   := sigBE
+        lastTPPrice   := sigTP
+        lastSetupName := "OR15+FVG LIMIT"
+        lastDir       := "SHORT"
+        lastMicros    := qtyMicros
+
+        strategy.entry("SHORT", strategy.short, qty=tvQty, limit=sigEnt, comment="SHORT " + str.tostring(qtyMicros) + "M")
+        strategy.exit("EXIT_SHORT", from_entry="SHORT", stop=activeSL, limit=activeTP, comment="TP/SL")
+        alert("🔥 [TOPSTEP v3.4] SELL LIMIT " + str.tostring(qtyMicros) + " Micro " + syminfo.ticker + " @ " + str.tostring(sigEnt, format.mintick) + " | SL: " + str.tostring(sigStp, format.mintick) + " | BE(+1.3R): " + str.tostring(sigBE, format.mintick) + " | TP(+2R): " + str.tostring(sigTP, format.mintick), alert.freq_once_per_bar_close)
+
+        box.new(bar_index - 2, low[2], bar_index + 10, high, border_color=color.new(color.red, 10), bgcolor=color.new(color.red, 78), text="SELL LIMIT " + str.tostring(qtyMicros) + "M", text_color=color.white, text_size=size.tiny)
+        line.new(bar_index, sigStp, bar_index + 10, sigStp, color=color.red, style=line.style_dashed)
+        line.new(bar_index, sigBE,  bar_index + 10, sigBE,  color=color.yellow, style=line.style_dotted)
+        line.new(bar_index, sigTP,  bar_index + 10, sigTP,  color=color.lime, style=line.style_dashed)
+
+// KHIEN BAO VE HOA VON (+1.3R): Chi kich hoat tu cay nen SAU khi khop lenh (position_size[1] != 0)
+if useBreakeven and strategy.position_size > 0 and strategy.position_size[1] > 0 and not beMoved and not na(activeBETrig) and high >= activeBETrig and close > activeEntry + syminfo.mintick * 4
+    activeSL := activeEntry + syminfo.mintick * 2
+    beMoved  := true
+    strategy.exit("EXIT_LONG", from_entry="LONG", stop=activeSL, limit=activeTP, comment="BE Shield +1.3R")
+
+if useBreakeven and strategy.position_size < 0 and strategy.position_size[1] < 0 and not beMoved and not na(activeBETrig) and low <= activeBETrig and close < activeEntry - syminfo.mintick * 4
+    activeSL := activeEntry - syminfo.mintick * 2
+    beMoved  := true
+    strategy.exit("EXIT_SHORT", from_entry="SHORT", stop=activeSL, limit=activeTP, comment="BE Shield +1.3R")
+
+if (strategy.position_size != 0 or not na(pendingBar)) and (pdllHit or inEodFlatten)
+    strategy.cancel_all()
+    strategy.close_all(comment=pdllHit ? "PDLL -$400 Cut" : "EOD Flatten 15:45 NY")
+    pendingBar := na
+
+// 6. BANG DIEU KHIEN TOPSTEP 50K TIENG VIET (GOC TREN BEN PHAI)
+var table panel = table.new(position.top_right, 2, 11, bgcolor=color.new(#0f172a, 10), border_color=color.new(#334155, 0), border_width=1)
+
+if barstate.islast
+    int totalClosed = strategy.closedtrades
+    float winRate   = totalClosed > 0 ? (strategy.wintrades * 100.0 / totalClosed) : 0.0
+    string r1Txt    = inNightSnip ? "DANG TRONG CA TOI (21:45-00:30 VN)" : (inOr15 ? "Dang do OR15 (21:30-21:45 VN)" : "Ngoai gio Ca Toi VN")
+    string r2Txt    = trendBullOk ? "TANG (Gia > VWAP & EMA)" : (trendBearOk ? "GIAM (Gia < VWAP & EMA)" : "Di ngang / Nhieu")
+    string r3Txt    = or15BullBreak ? "Da pha DINH OR15 (Canh LONG)" : (or15BearBreak ? "Da pha DAY OR15 (Canh SHORT)" : "Ket giua hop OR15 (Cam danh)")
+
+    table.cell(panel, 0, 0, "TOPSTEP 50K AUTO-BOT v3.4", text_color=color.white, bgcolor=color.new(#1e293b, 0), text_size=size.small)
+    table.cell(panel, 1, 0, syminfo.ticker + " (Quy doi MNQ $2/pt | Phi $2.20)", text_color=color.aqua, bgcolor=color.new(#1e293b, 0), text_size=size.small)
+
+    table.cell(panel, 0, 1, "1. Khung Gio VN", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 1, r1Txt, text_color=inNightSnip ? color.lime : color.yellow, text_size=size.small)
+
+    table.cell(panel, 0, 2, "2. Xu Huong Vi Mo", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 2, r2Txt, text_color=trendBullOk ? color.lime : (trendBearOk ? color.red : color.orange), text_size=size.small)
+
+    table.cell(panel, 0, 3, "3. Hanh Lang OR15", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 3, r3Txt, text_color=(or15BullBreak or or15BearBreak) ? color.aqua : color.orange, text_size=size.small)
+
+    table.cell(panel, 0, 4, "Cap Sang So Von", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 4, activeGearName + " (Max " + str.tostring(maxMicros) + " Micro)", text_color=color.yellow, text_size=size.small)
+
+    table.cell(panel, 0, 5, "Keo Gan Nhat", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 5, lastSetupName + " (" + lastDir + " " + str.tostring(lastMicros) + "M)", text_color=lastDir == "LONG" ? color.lime : (lastDir == "SHORT" ? color.red : color.white), text_size=size.small)
+
+    table.cell(panel, 0, 6, "Gia Vao Limit (FVG)", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 6, na(lastEntry) ? "-" : str.tostring(lastEntry, format.mintick), text_color=color.white, text_size=size.small)
+
+    table.cell(panel, 0, 7, "Cat Lo (Stop Loss)", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 7, na(lastSLPrice) ? "-" : str.tostring(lastSLPrice, format.mintick), text_color=color.red, text_size=size.small)
+
+    table.cell(panel, 0, 8, "Khien Hoa Von (+1.3R)", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 8, na(lastBEPrice) ? "-" : str.tostring(lastBEPrice, format.mintick), text_color=color.yellow, text_size=size.small)
+
+    table.cell(panel, 0, 9, "Chot Loi (+2.0R TP)", text_color=color.silver, text_size=size.small)
+    table.cell(panel, 1, 9, na(lastTPPrice) ? "-" : str.tostring(lastTPPrice, format.mintick), text_color=color.lime, text_size=size.small)
+
+    table.cell(panel, 0, 10, "Backtest Lai Rong", text_color=color.silver, bgcolor=color.new(#1e293b, 0), text_size=size.small)
+    table.cell(panel, 1, 10, (curNetProfit >= 0 ? "+$" : "-$") + str.tostring(math.abs(curNetProfit), "#,###") + " | WR: " + str.tostring(winRate, "#.1") + "% (" + str.tostring(totalClosed) + " lenh)", text_color=curNetProfit >= 0 ? color.lime : color.red, bgcolor=color.new(#1e293b, 0), text_size=size.small)

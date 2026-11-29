@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+data/histdata/
+data/dukascopy/
+chromebook_bundle.tar.gz
+*.zip
+*.png
+*.jpg

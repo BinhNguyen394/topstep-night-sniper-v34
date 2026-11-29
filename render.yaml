@@ -1,0 +1,7 @@
+services:
+  - type: web
+    name: topstep-night-sniper-v34
+    runtime: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python live_mentor_bot.py
+    plan: free

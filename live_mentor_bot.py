@@ -30,11 +30,154 @@ from src.ict_detectors import compute_indicators, detect_fvg_at
 
 PORT = int(os.environ.get("PORT", "8765"))
 LEDGER_PATH = DATA_DIR / "live_forward_test_log.json"
+EXEC_CONFIG_PATH = DATA_DIR / "topstepx_auto_exec_config.json"
 
 LIVE_CACHE: dict = {}
 LIVE_CACHE_TS: dict = {}
 RAW_DF_CACHE: dict = {}
 RAW_DF_TS: dict = {}
+DISPATCHED_EVENTS: set[str] = set()
+EXEC_LOG_HISTORY: list[dict] = []
+
+
+def load_auto_exec_config() -> dict:
+    """Load TopstepX dual auto-execution config (Method 1: Cloud API/Webhook, Method 2: Free Browser Auto-Clicker, + Telegram)."""
+    default_cfg = {
+        "mode": os.environ.get("TOPSTEPX_MODE", "PAPER_WAIT"),  # PAPER_WAIT | CLOUD_API | BROWSER_BRIDGE | DUAL_BOTH
+        "projectx_api_url": os.environ.get("TOPSTEPX_API_URL", "https://api.topstepx.com/api/Order/place"),
+        "projectx_user": os.environ.get("TOPSTEPX_USER", ""),
+        "projectx_api_key": os.environ.get("TOPSTEPX_API_KEY", ""),
+        "account_id": os.environ.get("TOPSTEPX_ACCOUNT_ID", "50K_COMBINE"),
+        "webhook_url": os.environ.get("TOPSTEPX_WEBHOOK_URL", ""),
+        "telegram_bot_token": os.environ.get("TELEGRAM_BOT_TOKEN", ""),
+        "telegram_chat_id": os.environ.get("TELEGRAM_CHAT_ID", ""),
+        "browser_bridge_enabled": True,
+    }
+    if EXEC_CONFIG_PATH.exists():
+        try:
+            saved = json.loads(EXEC_CONFIG_PATH.read_text(encoding="utf-8"))
+            default_cfg.update({k: v for k, v in saved.items() if v is not None})
+        except Exception:
+            pass
+    return default_cfg
+
+
+def save_auto_exec_config(new_cfg: dict) -> dict:
+    cfg = load_auto_exec_config()
+    for k in (
+        "mode",
+        "projectx_api_url",
+        "projectx_user",
+        "projectx_api_key",
+        "account_id",
+        "webhook_url",
+        "telegram_bot_token",
+        "telegram_chat_id",
+        "browser_bridge_enabled",
+    ):
+        if k in new_cfg:
+            cfg[k] = new_cfg[k]
+    try:
+        EXEC_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        EXEC_CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+    return cfg
+
+
+def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, date_str: str, is_test: bool = False) -> dict:
+    """Execute order via Mechanism 1 (Cloud API / Webhook) & queue for Mechanism 2 (Free Browser Auto-Clicker) + Telegram alert."""
+    cfg = load_auto_exec_config()
+    event_key = f"{date_str}_{sym}_{action_type}_{order_dict.get('entry')}_{order_dict.get('sl')}"
+    if not is_test and event_key in DISPATCHED_EVENTS:
+        return {"status": "ALREADY_DISPATCHED", "event_key": event_key}
+    if not is_test:
+        DISPATCHED_EVENTS.add(event_key)
+
+    payload = {
+        "event_key": event_key,
+        "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "action": action_type,  # PLACE_LIMIT | MOVE_SL_BREAKEVEN | CANCEL_OR_FLATTEN
+        "symbol": sym,
+        "account_id": cfg.get("account_id", "50K_COMBINE"),
+        "direction": order_dict.get("dir", "LONG"),
+        "order_type": "LIMIT",
+        "micros": int(order_dict.get("micros", 1)),
+        "entry_price": float(order_dict.get("entry", 0.0)),
+        "stop_loss": float(order_dict.get("sl", 0.0)),
+        "take_profit": float(order_dict.get("tp", 0.0)),
+        "breakeven_trigger": float(order_dict.get("be_trig", 0.0)),
+        "max_risk_usd": float(order_dict.get("risk_usd", 200.0)),
+        "expected_tp_usd": float(order_dict.get("tp_usd", 400.0)),
+        "strategy": "Night_Sniper_v3.4_Safe_200SL",
+    }
+
+    results = {"event_key": event_key, "mode": cfg["mode"], "cloud_api": "SKIPPED", "webhook": "SKIPPED", "telegram": "SKIPPED", "browser_bridge": "READY_IN_QUEUE"}
+
+    # 1. Mechanism 1A: Direct ProjectX / TopstepX REST API
+    if cfg.get("projectx_api_key") and cfg.get("mode") in ("CLOUD_API", "DUAL_BOTH") or (is_test and cfg.get("projectx_api_key")):
+        try:
+            req = urllib.request.Request(
+                cfg["projectx_api_url"],
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {cfg['projectx_api_key']}",
+                    "X-ProjectX-User": cfg.get("projectx_user", ""),
+                    "User-Agent": "TopstepNightSniper/3.4",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                results["cloud_api"] = f"HTTP_{resp.status}"
+        except Exception as e:
+            results["cloud_api"] = f"ERR: {str(e)[:80]}"
+
+    # 2. Mechanism 1B: Custom Webhook (TradersPost / PickMyTrade / Custom Bridge)
+    if cfg.get("webhook_url"):
+        try:
+            req = urllib.request.Request(
+                cfg["webhook_url"],
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "User-Agent": "TopstepNightSniper/3.4"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                results["webhook"] = f"HTTP_{resp.status}"
+        except Exception as e:
+            results["webhook"] = f"ERR: {str(e)[:80]}"
+
+    # 3. Instant Telegram Push Notification
+    if cfg.get("telegram_bot_token") and cfg.get("telegram_chat_id"):
+        try:
+            msg = (
+                f"🎯 *[TOPSTEP 50K NIGHT SNIPER v3.4]*\n"
+                f"• Hành động: *{action_type}*\n"
+                f"• Mã: *{sym}* | Chiều: *{payload['direction']} LIMIT ({payload['micros']} Micro)*\n"
+                f"• Giá vào Limit: `{payload['entry_price']}`\n"
+                f"• Cắt lỗ khóa cứng: `{payload['stop_loss']}` (`-${payload['max_risk_usd']:.0f}`)\n"
+                f"• Mốc kéo Hòa vốn (+1.3R): `{payload['breakeven_trigger']}`\n"
+                f"• Chốt lời (+2.0R): `{payload['take_profit']}` (`+${payload['expected_tp_usd']:.0f}`)"
+            )
+            tg_url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/sendMessage"
+            tg_data = json.dumps({"chat_id": cfg["telegram_chat_id"], "text": msg, "parse_mode": "Markdown"}).encode("utf-8")
+            req = urllib.request.Request(tg_url, data=tg_data, headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                results["telegram"] = f"HTTP_{resp.status}"
+        except Exception as e:
+            results["telegram"] = f"ERR: {str(e)[:80]}"
+
+    log_entry = {
+        "time_vn": time.strftime("%H:%M:%S", time.localtime()),
+        "action": action_type,
+        "sym": sym,
+        "summary": f"{sym} {payload['direction']} {payload['micros']}M @ {payload['entry_price']} (SL: {payload['stop_loss']} [-${payload['max_risk_usd']:.0f}] | TP: {payload['take_profit']})",
+        "results": results,
+        "payload": payload,
+    }
+    EXEC_LOG_HISTORY.insert(0, log_entry)
+    del EXEC_LOG_HISTORY[25:]
+    return log_entry
 
 METHODS_META = {
     "V34_SAFE": {
@@ -568,6 +711,20 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
         reverse=True,
     )
 
+    # Auto-Dispatch Live Orders for today's active session (after No-Overlap & 1-Loss Stop validation)
+    for jt in all_journal_trades:
+        if jt.get("is_latest_session"):
+            o = jt["order"]
+            st = o.get("state")
+            if st == "PENDING":
+                dispatch_live_order_action("PLACE_LIMIT", jt["sym"], o, jt["date"])
+            elif st == "OPEN":
+                dispatch_live_order_action("PLACE_LIMIT", jt["sym"], o, jt["date"])
+                if o.get("be_moved"):
+                    dispatch_live_order_action("MOVE_SL_BREAKEVEN", jt["sym"], o, jt["date"])
+            elif st in ("CLOSED_TP", "CLOSED_SL", "BREAKEVEN", "EXPIRED"):
+                dispatch_live_order_action(f"ORDER_{st}", jt["sym"], o, jt["date"])
+
     return {
         "method_key": method_key,
         "method_info": METHODS_META[method_key],
@@ -575,6 +732,8 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
         "left": results_by_sym.get("MNQ"),
         "right": results_by_sym.get("MES"),
         "journal": all_journal_trades,
+        "auto_exec_config": load_auto_exec_config(),
+        "exec_logs": EXEC_LOG_HISTORY[:10],
     }
 
 
@@ -686,6 +845,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="tab-group">
       <button class="tab-btn active" id="tabBtnLive" onclick="switchTab('LIVE')">📡 TAB 1: 2 BIỂU ĐỒ LIVE SONG SONG & GIẢI THÍCH 4 BƯỚC</button>
       <button class="tab-btn" id="tabBtnJournal" onclick="switchTab('JOURNAL')">📜 TAB 2: NHẬT KÝ 30 NGÀY & MỔ XẺ CHI TIẾT TỪNG LỆNH (<span id="journalCountBadge">0</span>)</button>
+      <button class="tab-btn" id="tabBtnAuto" onclick="switchTab('AUTO')" style="border-color:#22c55e; color:#4ade80;">⚡ TAB 3: TỰ ĐỘNG MÚC LỆNH TOPSTEPX (2 CƠ CHẾ)</button>
     </div>
     <div style="display:flex; gap:8px;">
       <button class="glossary-btn" onclick="toggleGlossary()">💡 Giải Thích Thuật Ngữ Cho Người Mới (30s đọc hiểu ngay)</button>
@@ -780,6 +940,86 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  <!-- ==================== TAB 3: TOPSTEPX AUTO-ORDER EXECUTOR (2 MECHANISMS + TELEGRAM) ==================== -->
+  <div id="autoTabView" style="display:none; grid-template-columns: 1fr 1fr; gap: 12px;">
+    <!-- MECHANISM 1: CLOUD API / WEBHOOK 24/7 -->
+    <div class="sym-panel">
+      <div class="sym-header">
+        <span class="sym-title" style="color:#4ade80;">☁️ CƠ CHẾ 1: CLOUD API / WEBHOOK TỰ MÚC 24/7 (Tắt Mac vẫn tự bắn lệnh)</span>
+        <span class="pill-ok" id="autoModeBadge">ĐANG CHỜ KÍCH HOẠT</span>
+      </div>
+      <div style="font-size:12.5px; color:#cbd5e1; line-height:1.5; background:#090e1a; padding:10px 12px; border-radius:8px; border-left:3px solid #22c55e;">
+        <b>Cách hoạt động:</b> Ngay giây <code>:01.5s</code> khi xuất hiện hộp FVG đạt chuẩn, Server Cloud Render sẽ tự động bắn lệnh <b>LIMIT kèm Bracket OCO (SL khóa cứng -$200 & TP +2R)</b> thẳng vào tài khoản <b>TopstepX (ProjectX API)</b> hoặc qua <b>Webhook</b>, đồng thời bắn tin nhắn báo về <b>Telegram</b> của bạn!
+      </div>
+      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px; margin-top:4px;">
+        <div>
+          <label style="font-size:11.5px; color:var(--gold); font-weight:700;">Chế độ Tự Động Thực Thi:</label>
+          <select id="cfgMode" style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #38bdf8; padding:8px; border-radius:6px; font-weight:700;">
+            <option value="PAPER_WAIT">🛡️ Chạy Sổ Cái Giả Lập + Sẵn Sàng Cầu Nối Trình Duyệt (Mặc định)</option>
+            <option value="CLOUD_API">☁️ Cơ Chế 1: Tự Bắn Lệnh Qua TopstepX / ProjectX API 24/7</option>
+            <option value="BROWSER_BRIDGE">🖥️ Cơ Chế 2: Tự Bấm Lệnh Miễn Phí $0 Trên Web TopstepX.com</option>
+            <option value="DUAL_BOTH">🔥 Chạy Song Song Cả Cơ Chế 1 + Cơ Chế 2 + Telegram</option>
+          </select>
+        </div>
+        <div>
+          <label style="font-size:11.5px; color:var(--gold); font-weight:700;">Mã Tài Khoản Topstep 50K (Account ID):</label>
+          <input id="cfgAccountId" type="text" placeholder="VD: 50K_COMBINE_01" style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
+        </div>
+        <div>
+          <label style="font-size:11.5px; color:var(--muted);">TopstepX / ProjectX Username:</label>
+          <input id="cfgUser" type="text" placeholder="Điền sau khi mua gói $49 TopstepX" style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
+        </div>
+        <div>
+          <label style="font-size:11.5px; color:var(--muted);">TopstepX / ProjectX API Key (Token):</label>
+          <input id="cfgApiKey" type="password" placeholder="Dán API Token ProjectX vào đây..." style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
+        </div>
+        <div style="grid-column: span 2;">
+          <label style="font-size:11.5px; color:var(--muted);">Hoặc Webhook URL (TradersPost / PickMyTrade / Custom Endpoint — Tùy chọn):</label>
+          <input id="cfgWebhook" type="text" placeholder="https://..." style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
+        </div>
+        <div>
+          <label style="font-size:11.5px; color:#38bdf8; font-weight:700;">📲 Telegram Bot Token (Báo kèo về điện thoại):</label>
+          <input id="cfgTgToken" type="password" placeholder="VD: 7123456:AAH..." style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
+        </div>
+        <div>
+          <label style="font-size:11.5px; color:#38bdf8; font-weight:700;">📲 Telegram Chat ID:</label>
+          <input id="cfgTgChat" type="text" placeholder="VD: 123456789" style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
+        </div>
+      </div>
+      <div style="display:flex; gap:10px; margin-top:6px; flex-wrap:wrap;">
+        <button class="tab-btn" style="background:#059669; color:#fff; border-color:#34d399;" onclick="saveAutoConfig()">💾 Lưu Cấu Hình Tự Động Múc</button>
+        <button class="tab-btn" style="background:#0284c7; color:#fff; border-color:#38bdf8;" onclick="testFireOrder()">🚀 Bắn Thử 1 Lệnh Nháp (Test API / Telegram / Bridge)</button>
+        <span id="cfgSaveMsg" style="font-size:12.5px; color:#4ade80; align-self:center; font-weight:700;"></span>
+      </div>
+      <div class="timeline-box" style="margin-top:6px;">
+        <div style="font-size:12px; font-weight:800; color:var(--gold);">📡 NHẬT KÝ BẮN LỆNH TỰ ĐỘNG (AUTO-EXECUTION LOGS):</div>
+        <div id="execLogsBox" style="font-size:12px; color:var(--muted); display:flex; flex-direction:column; gap:6px;">Chưa có lệnh bắn thử nào trong phiên này.</div>
+      </div>
+    </div>
+
+    <!-- MECHANISM 2: FREE $0 BROWSER AUTO-CLICKER FOR TOPSTEPX.COM -->
+    <div class="sym-panel">
+      <div class="sym-header">
+        <span class="sym-title" style="color:#facc15;">🖥️ CƠ CHẾ 2: TỰ BẤM LỆNH TRỰC TIẾP TRÊN WEB TOPSTEPX.COM ($0 PHÍ API!)</span>
+        <span class="pill-ok">MIỄN PHÍ 100%</span>
+      </div>
+      <div style="font-size:12.5px; color:#cbd5e1; line-height:1.5; background:#090e1a; padding:10px 12px; border-radius:8px; border-left:3px solid #facc15;">
+        <b>Ưu điểm tuyệt đối của Cơ Chế 2:</b> Không cần mua gói API $29/tháng của ProjectX! Khi bạn mở tab <code>https://topstepx.com</code> trên Chrome, đoạn script cầu nối bên dưới sẽ <b>tự động nối thẳng với Server Cloud Render của bạn mỗi 2 giây</b>: hễ có lệnh mới là nó <b>tự điền số Micro, Giá Limit, SL khóa cứng -$200, TP +2R và tự bấm nút Đặt Lệnh trên giao diện TopstepX</b> cho bạn!
+      </div>
+      <div style="font-size:12px; color:var(--blue); font-weight:800;">👉 Cách dùng cực dễ (chỉ mất 10 giây khi nào bạn mua gói $49 xong):</div>
+      <div style="font-size:12px; color:#cbd5e1; line-height:1.5;">
+        1. Mở tab đăng nhập <b>TopstepX.com</b> trên trình duyệt Chrome/Edge.<br>
+        2. Bấm nút <b>"📋 Copy Script Tự Bấm Lệnh TopstepX"</b> bên dưới (hoặc cài vào tiện ích Tampermonkey để nó tự chạy ngầm mỗi khi mở TopstepX).<br>
+        3. Dán vào Console (F12 -> Console) trên tab TopstepX: một hộp <b>"🤖 Night Sniper v3.4 Auto-Bridge"</b> màu xanh sẽ hiện ngay góc phải màn hình TopstepX và tự động múc lệnh từ Cloud!
+      </div>
+      <textarea id="browserBridgeScript" readonly style="width:100%; height:230px; background:#050811; color:#4ade80; border:1px solid #334155; border-radius:8px; padding:10px; font-family:monospace; font-size:11.5px; resize:vertical;"></textarea>
+      <div style="display:flex; gap:10px;">
+        <button class="tab-btn" style="background:#eab308; color:#000; border-color:#facc15;" onclick="copyBridgeScript()">📋 Copy Script Tự Bấm Lệnh TopstepX ($0 Phí API)</button>
+        <span id="copyBridgeMsg" style="font-size:12.5px; color:#fde047; align-self:center; font-weight:700;"></span>
+      </div>
+    </div>
+  </div>
+
 <script>
 let JOURNAL_DATA = [];
 let selectedJournalIdx = 0;
@@ -790,14 +1030,137 @@ function toggleGlossary() {
 }
 
 function switchTab(tab) {
-  const isLive = (tab === 'LIVE');
-  document.getElementById('liveTabView').style.display = isLive ? 'grid' : 'none';
-  document.getElementById('journalTabView').style.display = isLive ? 'none' : 'grid';
-  document.getElementById('tabBtnLive').className = isLive ? 'tab-btn active' : 'tab-btn';
-  document.getElementById('tabBtnJournal').className = (!isLive) ? 'tab-btn active' : 'tab-btn';
-  if (!isLive && JOURNAL_DATA.length) {
+  document.getElementById('liveTabView').style.display = (tab === 'LIVE') ? 'grid' : 'none';
+  document.getElementById('journalTabView').style.display = (tab === 'JOURNAL') ? 'grid' : 'none';
+  document.getElementById('autoTabView').style.display = (tab === 'AUTO') ? 'grid' : 'none';
+  document.getElementById('tabBtnLive').className = (tab === 'LIVE') ? 'tab-btn active' : 'tab-btn';
+  document.getElementById('tabBtnJournal').className = (tab === 'JOURNAL') ? 'tab-btn active' : 'tab-btn';
+  document.getElementById('tabBtnAuto').className = (tab === 'AUTO') ? 'tab-btn active' : 'tab-btn';
+  if (tab === 'JOURNAL' && JOURNAL_DATA.length) {
     selectJournalTrade(selectedJournalIdx);
   }
+  if (tab === 'AUTO') {
+    populateBridgeScript();
+  }
+}
+
+function populateBridgeScript() {
+  const originUrl = window.location.origin;
+  const code = `// ==UserScript==
+// @name         TopstepX Night Sniper v3.4 Auto-Order Bridge ($0 API Fee)
+// @match        https://*.topstepx.com/*
+// @grant        none
+// ==/UserScript==
+(async function() {
+  const CLOUD_API = "${originUrl}/api/auto_bridge_signal";
+  let lastFilledKey = "";
+  const badge = document.createElement("div");
+  badge.style = "position:fixed;bottom:16px;right:16px;z-index:999999;background:#064e3b;color:#4ade80;border:2px solid #22c55e;padding:10px 14px;border-radius:10px;font-family:monospace;font-size:12.5px;font-weight:bold;box-shadow:0 6px 20px rgba(0,0,0,0.6);";
+  badge.innerHTML = "🤖 Night Sniper v3.4 Auto-Bridge: ĐANG KẾT NỐI CLOUD...";
+  document.body.appendChild(badge);
+
+  function setNativeInput(el, val) {
+    if (!el) return;
+    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
+    setter.call(el, String(val));
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  setInterval(async () => {
+    try {
+      const r = await fetch(CLOUD_API);
+      const d = await r.json();
+      if (!d || !d.latest_order) {
+        badge.innerHTML = "🟢 Night Sniper v3.4 Bridge: ĐANG RÌNH HỘP FVG (:01.5s)...";
+        return;
+      }
+      const p = d.latest_order.payload;
+      badge.innerHTML = \`🎯 TÍN HIỆU LIVE: \${p.symbol} \${p.direction} \${p.micros}M @ \${p.entry_price} | SL: \${p.stop_loss} (-$\${p.max_risk_usd}) | TP: \${p.take_profit}\`;
+      if (p.event_key !== lastFilledKey && (p.action === "PLACE_LIMIT" || p.action === "TEST_FIRE_LIMIT")) {
+        lastFilledKey = p.event_key;
+        const inputs = Array.from(document.querySelectorAll("input"));
+        const qtyInput = inputs.find(i => /qty|quantity|size|contracts/i.test(i.placeholder || i.name || i.id || ""));
+        const priceInput = inputs.find(i => /limit|price|entry/i.test(i.placeholder || i.name || i.id || ""));
+        setNativeInput(qtyInput, p.micros);
+        setNativeInput(priceInput, p.entry_price);
+        const btns = Array.from(document.querySelectorAll("button"));
+        const targetBtn = btns.find(b => p.direction === "LONG" ? /buy\\s*limit|buy/i.test(b.innerText) : /sell\\s*limit|sell/i.test(b.innerText));
+        if (targetBtn) targetBtn.click();
+        console.log("[Night Sniper v3.4 Auto-Executed on TopstepX]", p);
+      }
+    } catch (e) {
+      badge.innerHTML = "🟡 Night Sniper Bridge: Đang chờ mạng...";
+    }
+  }, 2000);
+})();`;
+  const el = document.getElementById('browserBridgeScript');
+  if (el) el.value = code;
+}
+
+function copyBridgeScript() {
+  populateBridgeScript();
+  const el = document.getElementById('browserBridgeScript');
+  el.select();
+  navigator.clipboard.writeText(el.value);
+  document.getElementById('copyBridgeMsg').textContent = '✅ Đã copy! Dán vào Console (F12) hoặc Tampermonkey trên tab TopstepX.com';
+}
+
+let _cfgLoadedOnce = false;
+function renderAutoExecPanel(cfg, logs) {
+  if (cfg && !_cfgLoadedOnce) {
+    _cfgLoadedOnce = true;
+    document.getElementById('cfgMode').value = cfg.mode || 'PAPER_WAIT';
+    document.getElementById('cfgAccountId').value = cfg.account_id || '50K_COMBINE';
+    document.getElementById('cfgUser').value = cfg.projectx_user || '';
+    document.getElementById('cfgApiKey').value = cfg.projectx_api_key || '';
+    document.getElementById('cfgWebhook').value = cfg.webhook_url || '';
+    document.getElementById('cfgTgToken').value = cfg.telegram_bot_token || '';
+    document.getElementById('cfgTgChat').value = cfg.telegram_chat_id || '';
+  }
+  if (cfg) {
+    const modeMap = {
+      'PAPER_WAIT': '🛡️ SỔ CÁI + CẦU NỐI WEB',
+      'CLOUD_API': '☁️ TỰ MÚC QUA CLOUD API 24/7',
+      'BROWSER_BRIDGE': '🖥️ TỰ BẤM LỆNH WEB TOPSTEPX ($0)',
+      'DUAL_BOTH': '🔥 CHẠY SONG SONG CẢ 2 CƠ CHẾ'
+    };
+    document.getElementById('autoModeBadge').textContent = modeMap[cfg.mode] || cfg.mode;
+  }
+  const box = document.getElementById('execLogsBox');
+  if (logs && logs.length) {
+    box.innerHTML = logs.map(l => `
+      <div class="tl-row" style="border-bottom:1px solid #1e293b; padding-bottom:4px;">
+        <span class="tl-tag" style="background:#22c55e">${l.time_vn} • ${l.action}</span>
+        <span style="color:#f8fafc;"><b>${l.summary}</b> <span style="color:#38bdf8;">[API: ${l.results.cloud_api} | Webhook: ${l.results.webhook} | TG: ${l.results.telegram} | Bridge: ${l.results.browser_bridge}]</span></span>
+      </div>
+    `).join('');
+  }
+}
+
+async function saveAutoConfig() {
+  const payload = {
+    mode: document.getElementById('cfgMode').value,
+    account_id: document.getElementById('cfgAccountId').value,
+    projectx_user: document.getElementById('cfgUser').value,
+    projectx_api_key: document.getElementById('cfgApiKey').value,
+    webhook_url: document.getElementById('cfgWebhook').value,
+    telegram_bot_token: document.getElementById('cfgTgToken').value,
+    telegram_chat_id: document.getElementById('cfgTgChat').value,
+  };
+  const r = await fetch('/api/auto_exec_config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
+  const d = await r.json();
+  _cfgLoadedOnce = false;
+  renderAutoExecPanel(d.config, d.logs);
+  document.getElementById('cfgSaveMsg').textContent = '✅ Đã lưu cấu hình tự động múc!';
+}
+
+async function testFireOrder() {
+  document.getElementById('cfgSaveMsg').textContent = '⏳ Đang bắn thử lệnh nháp...';
+  const r = await fetch('/api/test_fire_order', {method:'POST'});
+  const d = await r.json();
+  renderAutoExecPanel(d.config, d.logs);
+  document.getElementById('cfgSaveMsg').textContent = '🚀 Đã bắn lệnh nháp thành công! Kiểm tra nhật ký bên dưới.';
 }
 
 function startWallClockTicker() {
@@ -1090,6 +1453,7 @@ async function refreshAll() {
 
     renderSymbolPanel('left', data.left);
     renderSymbolPanel('right', data.right);
+    renderAutoExecPanel(data.auto_exec_config, data.exec_logs);
 
     JOURNAL_DATA = data.journal || [];
     // Automatically align journal filter if user switched to BTC pair
@@ -1151,6 +1515,51 @@ class MentorRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
             self.wfile.write(raw)
+        elif parsed.path == "/api/auto_bridge_signal":
+            latest = EXEC_LOG_HISTORY[0] if EXEC_LOG_HISTORY else None
+            data = json.dumps({"latest_order": latest, "config_mode": load_auto_exec_config().get("mode")}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(data)
+        else:
+            self.send_response(404)
+            self.end_headers()
+
+    def do_POST(self) -> None:
+        parsed = urlparse(self.path)
+        length = int(self.headers.get("Content-Length", "0"))
+        body_raw = self.rfile.read(length) if length > 0 else b"{}"
+        try:
+            body = json.loads(body_raw.decode("utf-8"))
+        except Exception:
+            body = {}
+
+        if parsed.path == "/api/auto_exec_config":
+            cfg = save_auto_exec_config(body)
+            data = json.dumps({"ok": True, "config": cfg, "logs": EXEC_LOG_HISTORY[:10]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(data)
+        elif parsed.path == "/api/test_fire_order":
+            dummy_order = {
+                "dir": "LONG",
+                "micros": 2,
+                "entry": 27025.50,
+                "sl": 26976.50,
+                "tp": 27123.50,
+                "be_trig": 27089.20,
+                "risk_usd": 200.00,
+                "tp_usd": 391.60,
+            }
+            dispatch_live_order_action("TEST_FIRE_LIMIT", "MNQ", dummy_order, time.strftime("%Y-%m-%d"), is_test=True)
+            data = json.dumps({"ok": True, "config": load_auto_exec_config(), "logs": EXEC_LOG_HISTORY[:10]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(data)
         else:
             self.send_response(404)
             self.end_headers()

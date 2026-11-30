@@ -187,29 +187,35 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                     active_order["state"] = "OPEN"
                     active_order["fill_idx"] = i
                     active_order["fill_time_vn"] = t_vn_bar
+                    active_order["fill_ts"] = str(times_idx[i])
                     timeline_events.append({
                         "time_vn": t_vn_bar,
                         "tag": "ĐÃ KHỚP LỆNH",
                         "color": "#38bdf8",
                         "text": f"Giá đã nhúng về đúng mép hộp {active_order['entry']:,.2f} và khớp {active_order['micros']} Micro {short_sym}! Điểm Cắt lỗ khóa cứng tại {active_order['sl']:,.2f} (-${active_order['risk_usd']:.0f}).",
                     })
+                    # Conservative Rule: if fill bar itself also touches SL, count as immediate SL loss
+                    if (active_order["dir"] == "LONG" and l <= active_order["sl"]) or (active_order["dir"] == "SHORT" and h >= active_order["sl"]):
+                        active_order["exit_idx"] = i
+                        active_order["exit_time_vn"] = t_vn_bar
+                        active_order["exit_ts"] = str(times_idx[i])
+                        active_order["state"] = "CLOSED_SL"
+                        active_order["realized_usd"] = -round(active_order["risk_usd"], 2)
+                        timeline_events.append({
+                            "time_vn": t_vn_bar,
+                            "tag": "CẮT LỖ (-1R)",
+                            "color": "#ef4444",
+                            "text": f"Cây nến khớp lệnh đâm xuyên luôn điểm Cắt lỗ {active_order['sl']:,.2f} (-${active_order['risk_usd']:.0f}). Cầu chì 1-Loss Stop kích hoạt: Nghỉ giao dịch hết đêm nay!",
+                        })
             elif st == "OPEN":
                 init_r = abs(active_order["entry"] - active_order["orig_sl"])
                 be_offset = 1.25 if pt_val == 2.0 else (0.50 if pt_val == 5.0 else 2.0)
                 if active_order["dir"] == "LONG":
-                    if not active_order.get("be_moved") and (h - active_order["entry"]) >= 1.3 * init_r:
-                        active_order["sl"] = round(active_order["entry"] + be_offset, 2)
-                        active_order["be_moved"] = True
-                        active_order["be_time_vn"] = t_vn_bar
-                        timeline_events.append({
-                            "time_vn": t_vn_bar,
-                            "tag": "KÉO SL HÒA VỐN",
-                            "color": "#facc15",
-                            "text": f"Giá tăng đạt mốc an toàn (+1.3R = {active_order['be_trig']:,.2f}) -> Bot tự động dời Cắt lỗ lên {active_order['sl']:,.2f} (bằng giá vào + bù phí). Lệnh này từ giờ KHÔNG THỂ THUA!",
-                        })
+                    # Strictly conservative bar order: check SL first, then TP, then move BE for NEXT bar
                     if l <= active_order["sl"]:
                         active_order["exit_idx"] = i
                         active_order["exit_time_vn"] = t_vn_bar
+                        active_order["exit_ts"] = str(times_idx[i])
                         if active_order.get("be_moved"):
                             active_order["state"] = "BREAKEVEN"
                             active_order["realized_usd"] = round(max(6.0, active_order["micros"] * (be_offset * pt_val - 2.20)), 2)
@@ -231,6 +237,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                     elif h >= active_order["tp"]:
                         active_order["exit_idx"] = i
                         active_order["exit_time_vn"] = t_vn_bar
+                        active_order["exit_ts"] = str(times_idx[i])
                         active_order["state"] = "CLOSED_TP"
                         active_order["realized_usd"] = round(active_order["risk_usd"] * 2.0 - active_order["micros"] * 2.20, 2)
                         timeline_events.append({
@@ -242,6 +249,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                     elif not is_247 and hm >= 1545:
                         active_order["exit_idx"] = i
                         active_order["exit_time_vn"] = t_vn_bar
+                        active_order["exit_ts"] = str(times_idx[i])
                         pts_eod = (c - active_order["entry"]) if active_order["dir"] == "LONG" else (active_order["entry"] - c)
                         pnl_eod = round(pts_eod * pt_val * active_order["micros"] - active_order["micros"] * 2.20, 2)
                         active_order["realized_usd"] = pnl_eod
@@ -252,20 +260,22 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "color": "#38bdf8",
                             "text": f"Tới 03:45 sáng VN (15:45 NY trước giờ đóng cửa sàn CME), bot tự động tất toán lệnh tại {c:,.2f} ({pnl_eod:+.0f} USD).",
                         })
-                else:
-                    if not active_order.get("be_moved") and (active_order["entry"] - l) >= 1.3 * init_r:
-                        active_order["sl"] = round(active_order["entry"] - be_offset, 2)
+                    elif not active_order.get("be_moved") and (h - active_order["entry"]) >= 1.3 * init_r:
+                        active_order["sl"] = round(active_order["entry"] + be_offset, 2)
                         active_order["be_moved"] = True
                         active_order["be_time_vn"] = t_vn_bar
                         timeline_events.append({
                             "time_vn": t_vn_bar,
                             "tag": "KÉO SL HÒA VỐN",
                             "color": "#facc15",
-                            "text": f"Giá giảm đạt mốc an toàn (+1.3R = {active_order['be_trig']:,.2f}) -> Bot tự dời Cắt lỗ xuống {active_order['sl']:,.2f}. Lệnh này KHÔNG THỂ THUA!",
+                            "text": f"Giá tăng đạt mốc an toàn (+1.3R = {active_order['be_trig']:,.2f}) -> Bot tự động dời Cắt lỗ lên {active_order['sl']:,.2f} (có hiệu lực từ nến kế tiếp). Lệnh này từ giờ KHÔNG THỂ THUA!",
                         })
+                else:
+                    # Strictly conservative bar order for SHORT: check SL first, then TP, then move BE for NEXT bar
                     if h >= active_order["sl"]:
                         active_order["exit_idx"] = i
                         active_order["exit_time_vn"] = t_vn_bar
+                        active_order["exit_ts"] = str(times_idx[i])
                         if active_order.get("be_moved"):
                             active_order["state"] = "BREAKEVEN"
                             active_order["realized_usd"] = round(max(6.0, active_order["micros"] * (be_offset * pt_val - 2.20)), 2)
@@ -287,6 +297,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                     elif l <= active_order["tp"]:
                         active_order["exit_idx"] = i
                         active_order["exit_time_vn"] = t_vn_bar
+                        active_order["exit_ts"] = str(times_idx[i])
                         active_order["state"] = "CLOSED_TP"
                         active_order["realized_usd"] = round(active_order["risk_usd"] * 2.0 - active_order["micros"] * 2.20, 2)
                         timeline_events.append({
@@ -298,6 +309,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                     elif not is_247 and hm >= 1545:
                         active_order["exit_idx"] = i
                         active_order["exit_time_vn"] = t_vn_bar
+                        active_order["exit_ts"] = str(times_idx[i])
                         pts_eod = (c - active_order["entry"]) if active_order["dir"] == "LONG" else (active_order["entry"] - c)
                         pnl_eod = round(pts_eod * pt_val * active_order["micros"] - active_order["micros"] * 2.20, 2)
                         active_order["realized_usd"] = pnl_eod
@@ -307,6 +319,16 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "tag": "ĐÓNG CUỐI PHIÊN (EOD)",
                             "color": "#38bdf8",
                             "text": f"Tới 03:45 sáng VN (15:45 NY trước giờ đóng cửa sàn CME), bot tự động tất toán lệnh tại {c:,.2f} ({pnl_eod:+.0f} USD).",
+                        })
+                    elif not active_order.get("be_moved") and (active_order["entry"] - l) >= 1.3 * init_r:
+                        active_order["sl"] = round(active_order["entry"] - be_offset, 2)
+                        active_order["be_moved"] = True
+                        active_order["be_time_vn"] = t_vn_bar
+                        timeline_events.append({
+                            "time_vn": t_vn_bar,
+                            "tag": "KÉO SL HÒA VỐN",
+                            "color": "#facc15",
+                            "text": f"Giá giảm đạt mốc an toàn (+1.3R = {active_order['be_trig']:,.2f}) -> Bot tự dời Cắt lỗ xuống {active_order['sl']:,.2f} (có hiệu lực từ nến kế tiếp). Lệnh này KHÔNG THỂ THUA!",
                         })
 
         if active_order is None and in_window and not holiday_block and (atr >= 0.85 * atr_slow or is_247):
@@ -470,18 +492,17 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
 
 
 def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "MNQ_MES") -> dict:
-    """Scan 30 days of 5m CME & Crypto bars for selected markets and strategy method."""
-    if method_key not in METHODS_META:
-        method_key = "V34_SAFE"
+    """Scan anchored 5m CME bars for MNQ (NAS100) & MES (US500) under the locked v3.4 Safe Gold-Standard configuration."""
+    method_key = "V34_SAFE"
+    pair_mode = "MNQ_MES"
 
     all_markets = [
         ("NQ=F", 2.0, "MNQ", "MNQ (NAS100 — Chỉ số Nasdaq 100)"),
         ("ES=F", 5.0, "MES", "MES (US500 — Chỉ số S&P 500)"),
-        ("BTC-USD", 0.1, "BTC", "BTC-USD (Bitcoin Chạy Live 24/7 Cả Cuối Tuần)"),
     ]
 
     results_by_sym = {}
-    all_journal_trades: list[dict] = []
+    candidates_by_day: dict[str, list[dict]] = {}
 
     for ticker, pt_val, short_sym, sym_label in all_markets:
         df_all = _get_symbol_df(ticker)
@@ -491,14 +512,12 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
             is_today = (d_idx == len(days) - 1)
             day_df = full_day[(full_day["hhmm"] >= 900) & (full_day["hhmm"] <= 1600)]
             if is_today and len(day_df) < 25:
-                # Show lead-in pre-market bars + live open bars so chart is never blank before 10:00 NY
                 day_df = full_day[full_day["hhmm"] <= 1600].tail(60)
                 if len(day_df) < 5:
                     day_df = df_all.tail(60)
             elif not is_today and len(day_df) < 12:
                 continue
             scanned = _scan_day_session(day_df, d_val, ticker, pt_val, short_sym, sym_label, method_key=method_key)
-            # On any past completed day, pending orders expire and open orders flatten at the session's final bar
             if not is_today and scanned["order"] is not None:
                 ord_p = scanned["order"]
                 if ord_p["state"] == "PENDING":
@@ -509,6 +528,7 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
                     pts_eod = (last_c - ord_p["entry"]) if ord_p["dir"] == "LONG" else (ord_p["entry"] - last_c)
                     pnl_eod = round(pts_eod * pt_val * ord_p["micros"] - ord_p["micros"] * 2.20, 2)
                     ord_p["realized_usd"] = pnl_eod
+                    ord_p["exit_time_vn"] = last_t_vn
                     ord_p["state"] = "CLOSED_TP" if pnl_eod > 25.0 else ("CLOSED_SL" if pnl_eod < -25.0 else "BREAKEVEN")
                     scanned["timeline"].append({
                         "time_vn": last_t_vn,
@@ -520,9 +540,9 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
             if scanned["order"] is not None and scanned["order"]["state"] != "EXPIRED":
                 ord_info = scanned["order"]
                 trade_id = f"{d_val}_{short_sym}_{ord_info['dir']}_{ord_info['entry']}"
-                all_journal_trades.append({
+                candidates_by_day.setdefault(str(d_val), []).append({
                     "id": trade_id,
-                    "is_latest_session": (d_idx == len(days) - 1),
+                    "is_latest_session": is_today,
                     "date": str(d_val),
                     "sym": short_sym,
                     "sym_label": sym_label,
@@ -537,26 +557,32 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
                     "bars": scanned["bars"],
                 })
 
-    all_journal_trades.sort(key=lambda x: (x["date"], x["order"].get("signal_time_vn", "")), reverse=True)
+    # Enforce strict Cross-Symbol No-Overlap & 1-Loss Stop per day across MNQ and MES
+    all_journal_trades: list[dict] = []
+    for d_str, day_cands in candidates_by_day.items():
+        # Sort by fill_time_vn (or signal_time_vn), and prioritize MNQ over MES on ties
+        day_cands.sort(key=lambda x: (x["order"].get("fill_time_vn", x["order"].get("signal_time_vn", "")), 0 if x["sym"] == "MNQ" else 1))
+        accepted_first = day_cands[0]
+        all_journal_trades.append(accepted_first)
+        if len(day_cands) > 1:
+            t1_ord = accepted_first["order"]
+            t2 = day_cands[1]
+            t2_ord = t2["order"]
+            # 1-Loss Stop: if first trade closed at SL, block second trade
+            # No-Overlap: only allow second trade if it filled strictly after first trade exited
+            t1_exit = t1_ord.get("exit_time_vn", "99:99")
+            t2_fill = t2_ord.get("fill_time_vn", t2_ord.get("signal_time_vn", "00:00"))
+            if t1_ord["state"] != "CLOSED_SL" and t2_fill > t1_exit:
+                all_journal_trades.append(t2)
 
-    # Choose which 2 charts to display side-by-side in Tab 1 based on pair_mode
-    if pair_mode == "BTC_MNQ":
-        left_chart = results_by_sym.get("BTC")
-        right_chart = results_by_sym.get("MNQ")
-    elif pair_mode == "BTC_MES":
-        left_chart = results_by_sym.get("BTC")
-        right_chart = results_by_sym.get("MES")
-    else:
-        left_chart = results_by_sym.get("MNQ")
-        right_chart = results_by_sym.get("MES")
+    all_journal_trades.sort(key=lambda x: (x["date"], x["order"].get("signal_time_vn", "")), reverse=True)
 
     return {
         "method_key": method_key,
         "method_info": METHODS_META[method_key],
         "pair_mode": pair_mode,
-        "left": left_chart,
-        "right": right_chart,
-        "btc": results_by_sym.get("BTC"),
+        "left": results_by_sym.get("MNQ"),
+        "right": results_by_sym.get("MES"),
         "journal": all_journal_trades,
     }
 
@@ -646,26 +672,22 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="clock-pill" id="liveWallClock">Đang đồng bộ đồng hồ sàn CME...</div>
   </div>
 
-  <!-- STRATEGY METHOD & MARKET SELECTOR BAR -->
+  <!-- LOCKED GOLD-STANDARD CONFIGURATION BANNER -->
   <div class="control-bar">
     <div class="ctrl-group">
-      <span class="ctrl-label">🧠 Phương Pháp Bot:</span>
-      <select class="ctrl-select" id="methodSelect" onchange="refreshAll()">
-        <option value="V34_SAFE">🛡️ Phương Pháp 1 (Khuyên Dùng): Night Sniper v3.4 Chuẩn An Toàn (Trần 6 Micro + 1-Loss Stop)</option>
-        <option value="V34_AGGR">⚡ Phương Pháp 2 (Tấn Công): Night Sniper v3.4 Dual (Đánh độc lập 2 mã, Trần 8 Micro)</option>
-        <option value="V34_DDS">🔒 Phương Pháp 3 (Siêu Bảo Toàn): Night Sniper v3.4 + Giảm Tải Drawdown ($180/lệnh)</option>
-        <option value="TURTLE_UNICORN">🦄 Phương Pháp 4 (Bắt Đỉnh/Đáy): ICT Turtle Soup + Unicorn (Quét thanh khoản OR15 + FVG)</option>
-      </select>
+      <span class="ctrl-label">🔒 Cấu Hình Đã Khóa Chuẩn Thi Quỹ Topstep 50K:</span>
+      <input type="hidden" id="methodSelect" value="V34_SAFE">
+      <input type="hidden" id="pairSelect" value="MNQ_MES">
+      <span style="background:#064e3b; color:#4ade80; border:1px solid #22c55e; padding:6px 12px; border-radius:7px; font-size:13px; font-weight:800;">
+        🛡️ Night Sniper v3.4 Chuẩn An Toàn (OR15 + VWAP + FVG Limit • Trần 6 Micro • No-Overlap • 1-Loss Stop)
+      </span>
+      <span style="background:#172554; color:#38bdf8; border:1px solid #38bdf8; padding:6px 12px; border-radius:7px; font-size:13px; font-weight:800;">
+        🔥 Cặp Song Sát Duy Nhất: MNQ (NAS100) + MES (US500)
+      </span>
     </div>
-    <div class="ctrl-group">
-      <span class="ctrl-label">📺 Cặp Biểu Đồ Hiển Thị:</span>
-      <select class="ctrl-select" id="pairSelect" onchange="refreshAll()" style="border-color:#22c55e;">
-        <option value="MNQ_MES">🔥 Cặp Chính Topstep: MNQ (NAS100) + MES (US500)</option>
-        <option value="BTC_MNQ">⚡ Chạy Live 24/7 Cuối Tuần: BTC-USD (Bitcoin) + MNQ (NAS100)</option>
-        <option value="BTC_MES">⚡ Chạy Live 24/7 Cuối Tuần: BTC-USD (Bitcoin) + MES (US500)</option>
-      </select>
+    <div class="method-desc-bar" id="methodDescText">
+      💡 <b>Quy tắc thực chiến đã khóa cứng:</b> Quét song song cả <b>MNQ (NAS100)</b> và <b>MES (US500)</b> trong khung 21:45 – 00:30 VN, nhưng <b>tại 1 thời điểm chỉ vào tối đa 1 lệnh duy nhất (No-Overlap — ưu tiên MNQ)</b>, rủi ro tối đa $300/lệnh (Trần 6 Micro), tự kéo SL về Hòa vốn ở +1.3R, chốt lời ở +2.0R (+$600), và thua 1 lệnh là khóa nghỉ hết đêm (1-Loss Stop).
     </div>
-    <div class="method-desc-bar" id="methodDescText">Đang tải mô tả phương pháp...</div>
   </div>
 
   <!-- Navigation Tabs & Beginner Glossary Toggle -->
@@ -747,11 +769,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:8px;">
         <h3 style="font-size:14px; color:var(--gold);">📜 NHẬT KÝ LỆNH 30 NGÀY QUA</h3>
         <select id="journalFilterSym" onchange="updateStatsAndJournal()" style="background:#1e293b; color:#fff; border:1px solid #334155; padding:4px 8px; border-radius:6px; font-size:12px;">
-          <option value="TOPSTEP">Cặp Quỹ Topstep (MNQ + MES)</option>
-          <option value="ALL">Tất cả mã (MNQ + MES + BTC)</option>
+          <option value="TOPSTEP">Cặp Song Sát Topstep (MNQ + MES)</option>
           <option value="MNQ">Chỉ MNQ (NAS100)</option>
           <option value="MES">Chỉ MES (US500)</option>
-          <option value="BTC">Chỉ BTC-USD (24/7)</option>
         </select>
       </div>
       <div style="font-size:12px; color:var(--muted);">👉 Bấm vào bất kỳ lệnh nào bên dưới để xem lại biểu đồ nến & giải thích chi tiết từng phút bên phải:</div>

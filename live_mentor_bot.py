@@ -86,11 +86,11 @@ def prepare_session_dataframe(df_raw: pd.DataFrame) -> pd.DataFrame:
 
 
 def _get_symbol_df(ticker: str) -> pd.DataFrame:
-    """Fetch 30 days of 5m bars + graft 0-second real-time index bars (^NDX / ^GSPC) to eliminate CME 10m free feed delay."""
+    """Fetch 60 days of 5m bars (anchored from 2026-10-28 so old trades never drop off) + graft 0-delay ^NDX / ^GSPC."""
     now = time.time()
     if ticker in RAW_DF_CACHE and (now - RAW_DF_TS.get(ticker, 0)) < 12.0:
         return RAW_DF_CACHE[ticker]
-    raw = yf.download(tickers=ticker, period="1mo", interval="5m", auto_adjust=False, progress=False, prepost=True)
+    raw = yf.download(tickers=ticker, period="60d", interval="5m", auto_adjust=False, progress=False, prepost=True)
     if isinstance(raw.columns, pd.MultiIndex):
         raw.columns = [str(c[0]).lower() for c in raw.columns]
     else:
@@ -100,6 +100,7 @@ def _get_symbol_df(ticker: str) -> pd.DataFrame:
         df.index = df.index.tz_localize("UTC").tz_convert("America/New_York")
     else:
         df.index = df.index.tz_convert("America/New_York")
+    df = df[df.index >= pd.Timestamp("2026-10-28", tz="America/New_York")]
 
     # Eliminate 10-minute free CME delay during live US session by grafting 0-delay ^NDX / ^GSPC + rolling futures basis
     rt_map = {"NQ=F": "^NDX", "ES=F": "^GSPC"}
@@ -497,8 +498,24 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
             elif not is_today and len(day_df) < 12:
                 continue
             scanned = _scan_day_session(day_df, d_val, ticker, pt_val, short_sym, sym_label, method_key=method_key)
-            if not is_today and scanned["order"] is not None and scanned["order"]["state"] == "PENDING":
-                scanned["order"]["state"] = "EXPIRED"
+            # On any past completed day, pending orders expire and open orders flatten at the session's final bar
+            if not is_today and scanned["order"] is not None:
+                ord_p = scanned["order"]
+                if ord_p["state"] == "PENDING":
+                    ord_p["state"] = "EXPIRED"
+                elif ord_p["state"] == "OPEN":
+                    last_c = float(day_df["close"].iloc[-1])
+                    last_t_vn = (day_df.index[-1] + pd.Timedelta(hours=12)).strftime("%H:%M")
+                    pts_eod = (last_c - ord_p["entry"]) if ord_p["dir"] == "LONG" else (ord_p["entry"] - last_c)
+                    pnl_eod = round(pts_eod * pt_val * ord_p["micros"] - ord_p["micros"] * 2.20, 2)
+                    ord_p["realized_usd"] = pnl_eod
+                    ord_p["state"] = "CLOSED_TP" if pnl_eod > 25.0 else ("CLOSED_SL" if pnl_eod < -25.0 else "BREAKEVEN")
+                    scanned["timeline"].append({
+                        "time_vn": last_t_vn,
+                        "tag": "ĐÓNG CUỐI PHIÊN (EOD)",
+                        "color": "#38bdf8",
+                        "text": f"Kết thúc phiên giao dịch tại {last_c:,.2f}, bot tự động tất toán lệnh trước giờ nghỉ ({pnl_eod:+.0f} USD).",
+                    })
             results_by_sym[short_sym] = scanned
             if scanned["order"] is not None and scanned["order"]["state"] != "EXPIRED":
                 ord_info = scanned["order"]

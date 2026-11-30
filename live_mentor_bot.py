@@ -86,9 +86,9 @@ def prepare_session_dataframe(df_raw: pd.DataFrame) -> pd.DataFrame:
 
 
 def _get_symbol_df(ticker: str) -> pd.DataFrame:
-    """Fetch 30 days of 5m bars with 12-second cache for fast multi-method switching."""
+    """Fetch 30 days of 5m bars + graft 0-second real-time index bars (^NDX / ^GSPC) to eliminate CME 10m free feed delay."""
     now = time.time()
-    if ticker in RAW_DF_CACHE and (now - RAW_DF_TS.get(ticker, 0)) < 14.0:
+    if ticker in RAW_DF_CACHE and (now - RAW_DF_TS.get(ticker, 0)) < 12.0:
         return RAW_DF_CACHE[ticker]
     raw = yf.download(tickers=ticker, period="1mo", interval="5m", auto_adjust=False, progress=False, prepost=True)
     if isinstance(raw.columns, pd.MultiIndex):
@@ -100,6 +100,29 @@ def _get_symbol_df(ticker: str) -> pd.DataFrame:
         df.index = df.index.tz_localize("UTC").tz_convert("America/New_York")
     else:
         df.index = df.index.tz_convert("America/New_York")
+
+    # Eliminate 10-minute free CME delay during live US session by grafting 0-delay ^NDX / ^GSPC + rolling futures basis
+    rt_map = {"NQ=F": "^NDX", "ES=F": "^GSPC"}
+    if ticker in rt_map:
+        try:
+            ix_raw = yf.download(tickers=rt_map[ticker], period="5d", interval="5m", auto_adjust=False, progress=False, prepost=True)
+            if isinstance(ix_raw.columns, pd.MultiIndex):
+                ix_raw.columns = [str(c[0]).lower() for c in ix_raw.columns]
+            else:
+                ix_raw.columns = [str(c).lower() for c in ix_raw.columns]
+            ix = ix_raw[["open", "high", "low", "close", "volume"]].dropna().copy()
+            ix.index = ix.index.tz_localize("UTC").tz_convert("America/New_York") if ix.index.tz is None else ix.index.tz_convert("America/New_York")
+            common = df.index.intersection(ix.index)
+            if len(common) >= 5:
+                basis = float((df.loc[common, "close"] - ix.loc[common, "close"]).tail(12).median())
+                newer = ix[ix.index > df.index[-1]].copy()
+                if len(newer) > 0:
+                    for col in ("open", "high", "low", "close"):
+                        newer[col] = (newer[col] + basis).round(2)
+                    df = pd.concat([df, newer])
+        except Exception:
+            pass
+
     df_prep = prepare_session_dataframe(df)
     RAW_DF_CACHE[ticker] = df_prep
     RAW_DF_TS[ticker] = now

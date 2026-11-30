@@ -1020,12 +1020,16 @@ function drawCandlestickChart(canvasId, visibleBars) {
   });
 }
 
+let _reqSeq = 0;
 async function refreshAll() {
   try {
+    const mySeq = ++_reqSeq;
     const methodKey = document.getElementById('methodSelect').value || 'V34_SAFE';
     const pairMode = document.getElementById('pairSelect').value || 'MNQ_MES';
     const res = await fetch(`/api/dual_live?method=${encodeURIComponent(methodKey)}&pair=${encodeURIComponent(pairMode)}`);
     const data = await res.json();
+    // Ignore stale response if user switched dropdown while request was in flight
+    if (mySeq !== _reqSeq || data.method_key !== document.getElementById('methodSelect').value) return;
 
     if (data.method_info) {
       document.getElementById('methodDescText').innerHTML = `💡 <b>Cơ chế hoạt động của ${data.method_info.name}:</b> ${data.method_info.desc}`;
@@ -1101,7 +1105,7 @@ class MentorRequestHandler(BaseHTTPRequestHandler):
 
 def _precision_clock_worker() -> None:
     """Wall-clock second-synchronized scanner: fires at :01.5 after every 5m bar close & every 15s in killzone."""
-    ext_url = os.environ.get("RENDER_EXTERNAL_URL") or f"http://127.0.0.1:{PORT}"
+    cloud_url = os.environ.get("RENDER_EXTERNAL_URL") or "https://topstep-night-sniper-v34.onrender.com"
     while True:
         now = time.time()
         rem = now % 15.0
@@ -1112,7 +1116,11 @@ def _precision_clock_worker() -> None:
             snap = fetch_dual_live_and_journal(method_key="V34_SAFE", pair_mode="MNQ_MES")
             LIVE_CACHE["V34_SAFE_MNQ_MES"] = snap
             LIVE_CACHE_TS["V34_SAFE_MNQ_MES"] = time.time()
-            urllib.request.urlopen(f"{ext_url}/api/ledger", timeout=10).read()
+            req = urllib.request.Request(
+                f"{cloud_url}/api/ledger",
+                headers={"User-Agent": "Mozilla/5.0 (compatible; TopstepNightSniperCloud/3.4)"},
+            )
+            urllib.request.urlopen(req, timeout=10).read()
         except Exception:
             pass
 

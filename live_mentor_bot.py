@@ -38,32 +38,11 @@ RAW_DF_TS: dict = {}
 
 METHODS_META = {
     "V34_SAFE": {
-        "name": "Phương Pháp 1 (Khuyên Dùng): Night Sniper v3.4 Chuẩn An Toàn",
-        "desc": "Đánh thuận xu hướng lớn (4 đường EMA + VWAP), đợi giá phá khung mở cửa OR15 rồi đặt lệnh chờ Limit tại hộp trống FVG. Khóa trần 6 Micro, mỗi thời điểm chỉ giữ 1 lệnh (No-Overlap) và thua 1 lệnh là nghỉ cả đêm (1-Loss Stop).",
-        "risk_usd": 300.0,
+        "name": "Night Sniper v3.4 Chuẩn An Toàn (Khóa SL -$200 • Trần 6 Micro • No-Overlap • 1-Loss Stop)",
+        "desc": "Đánh thuận xu hướng lớn (4 đường EMA + VWAP), đợi giá phá khung mở cửa OR15 rồi đặt lệnh chờ Limit tại hộp trống FVG. Khóa cứng rủi ro tối đa -$200/lệnh (Trần 6 Micro), tại 1 thời điểm chỉ giữ duy nhất 1 lệnh (No-Overlap) và thua 1 lệnh là nghỉ cả đêm (1-Loss Stop).",
+        "risk_usd": 200.0,
         "max_micros": 6,
         "mode": "TREND_FVG",
-    },
-    "V34_AGGR": {
-        "name": "Phương Pháp 2 (Tấn Công): Night Sniper v3.4 Dual (Max 8 Micro)",
-        "desc": "Cho phép cả MNQ (NAS100) và MES (US500) vào lệnh độc lập khi đủ 4 điều kiện thuận xu hướng OR15 + VWAP + FVG Limit, nâng trần tối đa lên 8 Micro để tối đa hóa lợi nhuận (+37,791 USD / 10 năm).",
-        "risk_usd": 300.0,
-        "max_micros": 8,
-        "mode": "TREND_FVG",
-    },
-    "V34_DDS": {
-        "name": "Phương Pháp 3 (Siêu Bảo Toàn): Night Sniper v3.4 + Giảm Tải Drawdown",
-        "desc": "Giống Phương Pháp 1 nhưng tự động hạ rủi ro xuống $150/lệnh (trần 3 Micro) khi tài khoản đang cần bảo vệ đệm an toàn, giúp tỷ lệ cháy quỹ giảm xuống mức thấp nhất (0 cháy năm 2026).",
-        "risk_usd": 180.0,
-        "max_micros": 4,
-        "mode": "TREND_FVG",
-    },
-    "TURTLE_UNICORN": {
-        "name": "Phương Pháp 4 (Đảo Chiều): ICT Turtle Soup + Unicorn Sweep",
-        "desc": "Săn bẫy cá mập (False Breakout): Đợi giá thò râu quét qua Đỉnh/Đáy OR15 để lấy thanh khoản rồi đóng nến chui ngược vào trong hộp OR15 kèm hộp trống FVG đảo chiều thì đặt lệnh Limit bắt đỉnh/đáy.",
-        "risk_usd": 300.0,
-        "max_micros": 6,
-        "mode": "TURTLE_SOUP",
     },
 }
 
@@ -100,7 +79,7 @@ def _get_symbol_df(ticker: str) -> pd.DataFrame:
         df.index = df.index.tz_localize("UTC").tz_convert("America/New_York")
     else:
         df.index = df.index.tz_convert("America/New_York")
-    df = df[df.index >= pd.Timestamp("2026-10-28", tz="America/New_York")]
+    df = df[df.index >= pd.Timestamp("2026-10-08", tz="America/New_York")]
 
     # Eliminate 10-minute free CME delay during live US session by grafting 0-delay ^NDX / ^GSPC + rolling futures basis
     rt_map = {"NQ=F": "^NDX", "ES=F": "^GSPC"}
@@ -239,7 +218,8 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                         active_order["exit_time_vn"] = t_vn_bar
                         active_order["exit_ts"] = str(times_idx[i])
                         active_order["state"] = "CLOSED_TP"
-                        active_order["realized_usd"] = round(active_order["risk_usd"] * 2.0 - active_order["micros"] * 2.20, 2)
+                        tp_pts = abs(active_order["tp"] - active_order["entry"])
+                        active_order["realized_usd"] = round(tp_pts * pt_val * active_order["micros"] - active_order["micros"] * 2.20, 2)
                         timeline_events.append({
                             "time_vn": t_vn_bar,
                             "tag": "CHỐT LỜI (+2R)",
@@ -260,7 +240,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "color": "#38bdf8",
                             "text": f"Tới 03:45 sáng VN (15:45 NY trước giờ đóng cửa sàn CME), bot tự động tất toán lệnh tại {c:,.2f} ({pnl_eod:+.0f} USD).",
                         })
-                    elif not active_order.get("be_moved") and (h - active_order["entry"]) >= 1.3 * init_r:
+                    elif not active_order.get("be_moved") and h >= active_order["be_trig"]:
                         active_order["sl"] = round(active_order["entry"] + be_offset, 2)
                         active_order["be_moved"] = True
                         active_order["be_time_vn"] = t_vn_bar
@@ -299,7 +279,8 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                         active_order["exit_time_vn"] = t_vn_bar
                         active_order["exit_ts"] = str(times_idx[i])
                         active_order["state"] = "CLOSED_TP"
-                        active_order["realized_usd"] = round(active_order["risk_usd"] * 2.0 - active_order["micros"] * 2.20, 2)
+                        tp_pts = abs(active_order["entry"] - active_order["tp"])
+                        active_order["realized_usd"] = round(tp_pts * pt_val * active_order["micros"] - active_order["micros"] * 2.20, 2)
                         timeline_events.append({
                             "time_vn": t_vn_bar,
                             "tag": "CHỐT LỜI (+2R)",
@@ -320,7 +301,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "color": "#38bdf8",
                             "text": f"Tới 03:45 sáng VN (15:45 NY trước giờ đóng cửa sàn CME), bot tự động tất toán lệnh tại {c:,.2f} ({pnl_eod:+.0f} USD).",
                         })
-                    elif not active_order.get("be_moved") and (active_order["entry"] - l) >= 1.3 * init_r:
+                    elif not active_order.get("be_moved") and l <= active_order["be_trig"]:
                         active_order["sl"] = round(active_order["entry"] - be_offset, 2)
                         active_order["be_moved"] = True
                         active_order["be_time_vn"] = t_vn_bar
@@ -334,33 +315,30 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
         if active_order is None and in_window and not holiday_block and (atr >= 0.85 * atr_slow or is_247):
             fvg = detect_fvg_at(highs, lows, atrs, i, min_atr_ratio=0.10 if is_247 else 0.12)
             if fvg is not None:
-                if mode == "TREND_FVG":
-                    bull_m = bool(e200[i] >= e600[i] and e20[i] >= e60[i])
-                    bear_m = bool(e200[i] < e600[i] and e20[i] < e60[i])
-                    bull_ok = fvg.direction == "bullish" and bull_m and c > or_h and c > vwap
-                    bear_ok = fvg.direction == "bearish" and bear_m and c < or_l and c < vwap
-                    setup_tag = "Night Sniper OR15 + FVG"
-                else:
-                    # Method 4: ICT Turtle Soup + Unicorn (Liquidity Sweep of OR15 Low/High + Reversal FVG)
-                    recent_swept_low = float(np.min(lows[max(0, i - 6) : i + 1])) < or_l and c > or_l
-                    recent_swept_high = float(np.max(highs[max(0, i - 6) : i + 1])) > or_h and c < or_h
-                    bull_ok = fvg.direction == "bullish" and recent_swept_low
-                    bear_ok = fvg.direction == "bearish" and recent_swept_high
-                    setup_tag = "ICT Turtle Soup + Unicorn"
+                bull_m = bool(e200[i] >= e600[i] and e20[i] >= e60[i])
+                bear_m = bool(e200[i] < e600[i] and e20[i] < e60[i])
+                bull_ok = fvg.direction == "bullish" and bull_m and c > or_h and c > vwap
+                bear_ok = fvg.direction == "bearish" and bear_m and c < or_l and c < vwap
+                setup_tag = "Night Sniper OR15 + FVG"
+                max_sl_pts = (risk_budget - 2.20) / pt_val
 
                 if bull_ok:
                     ent = float(fvg.high)
-                    sl = float(min(fvg.low, np.min(lows[max(0, i - 3) : i + 1])) - 0.15 * atr)
-                    r_pts = ent - sl
+                    raw_sl = float(min(fvg.low, np.min(lows[max(0, i - 3) : i + 1])) - 0.15 * atr)
+                    r_pts = ent - raw_sl
                     if 0.35 * atr <= r_pts <= 2.4 * atr:
-                        micros = max(1, min(max_micros, int(risk_budget // (r_pts * pt_val + 2.2))))
-                        r_usd = round(micros * (r_pts * pt_val + 2.2), 2)
+                        sl_pts = min(r_pts, max_sl_pts)
+                        sl = ent - sl_pts
+                        micros = max(1, min(max_micros, int(risk_budget // (sl_pts * pt_val + 2.20))))
+                        r_usd = round(micros * (sl_pts * pt_val + 2.20), 2)
+                        tp_usd = round(micros * (2.0 * r_pts * pt_val - 2.20), 2)
                         active_order = {
                             "state": "PENDING", "dir": "LONG", "setup": setup_tag, "signal_idx": i, "signal_time_vn": t_vn_bar,
+                            "signal_ts": str(times_idx[i]),
                             "entry": round(ent, 2), "sl": round(sl, 2), "orig_sl": round(sl, 2),
                             "tp": round(ent + 2.0 * r_pts, 2), "be_trig": round(ent + 1.3 * r_pts, 2),
                             "fvg_low": round(float(fvg.low), 2), "fvg_high": round(float(fvg.high), 2),
-                            "micros": micros, "risk_usd": r_usd, "r_pts": round(r_pts, 2),
+                            "micros": micros, "risk_usd": r_usd, "tp_usd": tp_usd, "r_pts": round(sl_pts, 2),
                             "expiry": min(len(day_df) - 1, i + 10),
                             "floating_usd": 0.0, "realized_usd": 0.0,
                         }
@@ -368,21 +346,25 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "time_vn": t_vn_bar,
                             "tag": "ĐẶT LỆNH CHỜ MUA",
                             "color": "#facc15",
-                            "text": f"[{setup_tag}] Tạo hộp trống FVG [{fvg.low:,.2f} – {fvg.high:,.2f}]. Bot đặt lệnh chờ MUA (BUY LIMIT) {micros} Micro tại {ent:,.2f} | Cắt lỗ: {sl:,.2f} (-${r_usd:.0f}) | Chốt lời: {ent+2.0*r_pts:,.2f} (+${r_usd*2:.0f}).",
+                            "text": f"[{setup_tag}] Tạo hộp trống FVG [{fvg.low:,.2f} – {fvg.high:,.2f}]. Bot đặt lệnh chờ MUA (BUY LIMIT) {micros} Micro tại {ent:,.2f} | Cắt lỗ khóa cứng: {sl:,.2f} (-${r_usd:.0f}) | Chốt lời: {ent+2.0*r_pts:,.2f} (+${tp_usd:.0f}).",
                         })
                 elif bear_ok:
                     ent = float(fvg.low)
-                    sl = float(max(fvg.high, np.max(highs[max(0, i - 3) : i + 1])) + 0.15 * atr)
-                    r_pts = sl - ent
+                    raw_sl = float(max(fvg.high, np.max(highs[max(0, i - 3) : i + 1])) + 0.15 * atr)
+                    r_pts = raw_sl - ent
                     if 0.35 * atr <= r_pts <= 2.4 * atr:
-                        micros = max(1, min(max_micros, int(risk_budget // (r_pts * pt_val + 2.2))))
-                        r_usd = round(micros * (r_pts * pt_val + 2.2), 2)
+                        sl_pts = min(r_pts, max_sl_pts)
+                        sl = ent + sl_pts
+                        micros = max(1, min(max_micros, int(risk_budget // (sl_pts * pt_val + 2.20))))
+                        r_usd = round(micros * (sl_pts * pt_val + 2.20), 2)
+                        tp_usd = round(micros * (2.0 * r_pts * pt_val - 2.20), 2)
                         active_order = {
                             "state": "PENDING", "dir": "SHORT", "setup": setup_tag, "signal_idx": i, "signal_time_vn": t_vn_bar,
+                            "signal_ts": str(times_idx[i]),
                             "entry": round(ent, 2), "sl": round(sl, 2), "orig_sl": round(sl, 2),
                             "tp": round(ent - 2.0 * r_pts, 2), "be_trig": round(ent - 1.3 * r_pts, 2),
                             "fvg_low": round(float(fvg.low), 2), "fvg_high": round(float(fvg.high), 2),
-                            "micros": micros, "risk_usd": r_usd, "r_pts": round(r_pts, 2),
+                            "micros": micros, "risk_usd": r_usd, "tp_usd": tp_usd, "r_pts": round(sl_pts, 2),
                             "expiry": min(len(day_df) - 1, i + 10),
                             "floating_usd": 0.0, "realized_usd": 0.0,
                         }
@@ -390,7 +372,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "time_vn": t_vn_bar,
                             "tag": "ĐẶT LỆNH CHỜ BÁN",
                             "color": "#facc15",
-                            "text": f"[{setup_tag}] Tạo hộp trống FVG [{fvg.low:,.2f} – {fvg.high:,.2f}]. Bot đặt lệnh chờ BÁN (SELL LIMIT) {micros} Micro tại {ent:,.2f} | Cắt lỗ: {sl:,.2f} (-${r_usd:.0f}) | Chốt lời: {ent-2.0*r_pts:,.2f} (+${r_usd*2:.0f}).",
+                            "text": f"[{setup_tag}] Tạo hộp trống FVG [{fvg.low:,.2f} – {fvg.high:,.2f}]. Bot đặt lệnh chờ BÁN (SELL LIMIT) {micros} Micro tại {ent:,.2f} | Cắt lỗ khóa cứng: {sl:,.2f} (-${r_usd:.0f}) | Chốt lời: {ent-2.0*r_pts:,.2f} (+${tp_usd:.0f}).",
                         })
 
     last = day_df.iloc[-1]
@@ -529,6 +511,7 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
                     pnl_eod = round(pts_eod * pt_val * ord_p["micros"] - ord_p["micros"] * 2.20, 2)
                     ord_p["realized_usd"] = pnl_eod
                     ord_p["exit_time_vn"] = last_t_vn
+                    ord_p["exit_ts"] = str(day_df.index[-1])
                     ord_p["state"] = "CLOSED_TP" if pnl_eod > 25.0 else ("CLOSED_SL" if pnl_eod < -25.0 else "BREAKEVEN")
                     scanned["timeline"].append({
                         "time_vn": last_t_vn,
@@ -557,11 +540,16 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
                     "bars": scanned["bars"],
                 })
 
-    # Enforce strict Cross-Symbol No-Overlap & 1-Loss Stop per day across MNQ and MES
+    # Enforce strict Cross-Symbol No-Overlap & 1-Loss Stop per day across MNQ and MES using exact NY timestamps
     all_journal_trades: list[dict] = []
     for d_str, day_cands in candidates_by_day.items():
-        # Sort by fill_time_vn (or signal_time_vn), and prioritize MNQ over MES on ties
-        day_cands.sort(key=lambda x: (x["order"].get("fill_time_vn", x["order"].get("signal_time_vn", "")), 0 if x["sym"] == "MNQ" else 1))
+        # Sort by exact fill_ts (or signal_ts), and prioritize MNQ over MES on ties
+        day_cands.sort(
+            key=lambda x: (
+                pd.Timestamp(x["order"].get("fill_ts") or x["order"].get("signal_ts") or "2099-01-01 00:00:00-05:00"),
+                0 if x["sym"] == "MNQ" else 1,
+            )
+        )
         accepted_first = day_cands[0]
         all_journal_trades.append(accepted_first)
         if len(day_cands) > 1:
@@ -569,13 +557,16 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
             t2 = day_cands[1]
             t2_ord = t2["order"]
             # 1-Loss Stop: if first trade closed at SL, block second trade
-            # No-Overlap: only allow second trade if it filled strictly after first trade exited
-            t1_exit = t1_ord.get("exit_time_vn", "99:99")
-            t2_fill = t2_ord.get("fill_time_vn", t2_ord.get("signal_time_vn", "00:00"))
-            if t1_ord["state"] != "CLOSED_SL" and t2_fill > t1_exit:
+            # No-Overlap: only allow second trade if its fill timestamp is strictly AFTER first trade's exit timestamp
+            ts1_exit = pd.Timestamp(t1_ord["exit_ts"]) if t1_ord.get("exit_ts") else pd.Timestamp("2099-01-01 00:00:00-05:00")
+            ts2_fill = pd.Timestamp(t2_ord["fill_ts"]) if t2_ord.get("fill_ts") else pd.Timestamp("1970-01-01 00:00:00-05:00")
+            if t1_ord["state"] != "CLOSED_SL" and ts2_fill > ts1_exit:
                 all_journal_trades.append(t2)
 
-    all_journal_trades.sort(key=lambda x: (x["date"], x["order"].get("signal_time_vn", "")), reverse=True)
+    all_journal_trades.sort(
+        key=lambda x: pd.Timestamp(x["order"].get("fill_ts") or x["order"].get("signal_ts") or f"{x['date']} 09:30:00-05:00"),
+        reverse=True,
+    )
 
     return {
         "method_key": method_key,
@@ -679,14 +670,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <input type="hidden" id="methodSelect" value="V34_SAFE">
       <input type="hidden" id="pairSelect" value="MNQ_MES">
       <span style="background:#064e3b; color:#4ade80; border:1px solid #22c55e; padding:6px 12px; border-radius:7px; font-size:13px; font-weight:800;">
-        🛡️ Night Sniper v3.4 Chuẩn An Toàn (OR15 + VWAP + FVG Limit • Trần 6 Micro • No-Overlap • 1-Loss Stop)
+        🛡️ Night Sniper v3.4 Chuẩn An Toàn (Khóa SL Tối Đa -$200/Lệnh • Trần 6 Micro • No-Overlap • 1-Loss Stop)
       </span>
       <span style="background:#172554; color:#38bdf8; border:1px solid #38bdf8; padding:6px 12px; border-radius:7px; font-size:13px; font-weight:800;">
         🔥 Cặp Song Sát Duy Nhất: MNQ (NAS100) + MES (US500)
       </span>
     </div>
     <div class="method-desc-bar" id="methodDescText">
-      💡 <b>Quy tắc thực chiến đã khóa cứng:</b> Quét song song cả <b>MNQ (NAS100)</b> và <b>MES (US500)</b> trong khung 21:45 – 00:30 VN, nhưng <b>tại 1 thời điểm chỉ vào tối đa 1 lệnh duy nhất (No-Overlap — ưu tiên MNQ)</b>, rủi ro tối đa $300/lệnh (Trần 6 Micro), tự kéo SL về Hòa vốn ở +1.3R, chốt lời ở +2.0R (+$600), và thua 1 lệnh là khóa nghỉ hết đêm (1-Loss Stop).
+      💡 <b>Quy tắc thực chiến đã khóa cứng:</b> Quét song song cả <b>MNQ (NAS100)</b> và <b>MES (US500)</b> trong khung 21:45 – 00:30 VN, nhưng <b>tại 1 thời điểm chỉ vào tối đa 1 lệnh duy nhất (No-Overlap — ưu tiên MNQ)</b>, khóa cứng rủi ro tối đa <b>-$200/lệnh (Trần 6 Micro)</b>, tự kéo SL về Hòa vốn ở +1.3R, chốt lời ở +2.0R, và thua 1 lệnh là khóa nghỉ hết đêm (1-Loss Stop).
     </div>
   </div>
 
@@ -705,10 +696,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <!-- Beginner Glossary Drawer -->
   <div class="glossary-box" id="glossaryDrawer">
     <div class="g-item">
-      <b>1. MNQ (NAS100), MES (US500) & BTC-USD là gì?</b>
+      <b>1. Cặp Song Sát MNQ (NAS100) & MES (US500) là gì?</b>
       • <b>MNQ (NAS100)</b>: Chỉ số 100 công ty công nghệ Mỹ ($2/điểm/Micro).<br>
       • <b>MES (US500)</b>: Chỉ số 500 công ty lớn nhất Mỹ ($5/điểm/Micro).<br>
-      • <b>BTC-USD</b>: Bitcoin chạy 24/7 cả Thứ Bảy & Chủ Nhật để bạn test luồng nến bất cứ lúc nào!
+      • Quét song song cả 2 mã nhưng <b>tại 1 thời điểm chỉ giữ tối đa 1 lệnh (No-Overlap)</b>.
     </div>
     <div class="g-item">
       <b>2. Vùng mở cửa OR15 (21:30 - 21:45 VN) là gì?</b>
@@ -723,8 +714,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       Khi giá tăng/giảm quá mạnh sẽ để lại một khoảng trống trên biểu đồ gọi là <b>Hộp FVG</b>. Bot không bao giờ mua đuổi ở đỉnh, mà đặt sẵn lệnh chờ (<b>Limit</b>) ở mép hộp vàng đợi giá hồi về đón!
     </div>
     <div class="g-item">
-      <b>5. Khiên Hòa Vốn (+1.3R) & Chốt lời (+2R) là gì?</b>
-      Mỗi lệnh rủi ro tối đa <b>-$300 (-1R)</b> để ăn <b>+$600 (+2R)</b>. Khi giá đi được 2/3 quãng đường (<b>+1.3R</b>), bot tự kéo điểm Cắt lỗ về bằng giá vào lệnh -> Từ lúc đó lệnh <b>bất tử, không thể thua!</b>
+      <b>5. Khóa SL -$200, Khiên Hòa Vốn (+1.3R) & Chốt lời (+2R)</b>
+      Mỗi lệnh khóa cứng rủi ro tối đa <b>-$200 (-1R)</b>. Khi giá đi được 2/3 quãng đường (<b>+1.3R</b>), bot tự kéo điểm Cắt lỗ về bằng giá vào lệnh -> Từ lúc đó lệnh <b>bất tử, không thể thua!</b>
     </div>
   </div>
 
@@ -833,8 +824,9 @@ function renderSymbolPanel(prefix, snap) {
   drawCandlestickChart(prefix + 'Canvas', snap.bars);
 
   const ord = snap.order;
+  const tpExpected = ord ? (ord.tp_usd || ord.risk_usd * 2) : 0;
   const step4Html = ord
-    ? `Đã bắt được hộp trống FVG <b>[${ord.fvg_low} – ${ord.fvg_high}]</b> lúc ${ord.signal_time_vn} VN.<br>👉 Đặt <b>${ord.dir} LIMIT ${ord.micros} Micro</b> tại <b>${ord.entry}</b> | Cắt lỗ: <b style="color:#f87171">${ord.sl} (-$${ord.risk_usd.toFixed(0)})</b> | Hòa vốn: <b style="color:#facc15">${ord.be_trig}</b> | Chốt lời: <b style="color:#4ade80">${ord.tp} (+$${(ord.risk_usd*2).toFixed(0)})</b>.`
+    ? `Đã bắt được hộp trống FVG <b>[${ord.fvg_low} – ${ord.fvg_high}]</b> lúc ${ord.signal_time_vn} VN.<br>👉 Đặt <b>${ord.dir} LIMIT ${ord.micros} Micro</b> tại <b>${ord.entry}</b> | Cắt lỗ: <b style="color:#f87171">${ord.sl} (-$${ord.risk_usd.toFixed(0)})</b> | Hòa vốn: <b style="color:#facc15">${ord.be_trig}</b> | Chốt lời: <b style="color:#4ade80">${ord.tp} (+$${tpExpected.toFixed(0)})</b>.`
     : `Độ biến động nến hiện tại = <b>${snap.vol_ratio}x</b> trung bình ngày. Chưa có hộp trống FVG nào đạt chuẩn để đặt lệnh chờ Limit.`;
 
   document.getElementById(prefix + 'StepsGrid').innerHTML = `
@@ -948,12 +940,13 @@ function selectJournalTrade(idx) {
   document.getElementById('detailStateBadge').textContent = o.state;
 
   const pnlVal = o.state === 'OPEN' ? (o.floating_usd || 0) : (o.realized_usd || 0);
+  const tpExpected = o.tp_usd || (o.risk_usd * 2);
   document.getElementById('detailMetricsGrid').innerHTML = `
     <div class="dm-box"><span>Chiều & Khối lượng</span><b style="color:var(--blue)">${o.dir} ${o.micros} Micro</b></div>
     <div class="dm-box"><span>Giá Vào Limit (Mép FVG)</span><b style="color:#fff">${o.entry}</b></div>
-    <div class="dm-box"><span>Cắt Lỗ Ban Đầu (-1R)</span><b style="color:#f87171">${o.orig_sl} (-$${o.risk_usd.toFixed(0)})</b></div>
+    <div class="dm-box"><span>Cắt Lỗ Khóa Cứng (Tối Đa -$200)</span><b style="color:#f87171">${o.orig_sl} (-$${o.risk_usd.toFixed(0)})</b></div>
     <div class="dm-box"><span>Mốc Kéo Hòa Vốn (+1.3R)</span><b style="color:#facc15">${o.be_trig}</b></div>
-    <div class="dm-box"><span>Đích Chốt Lời (+2.0R)</span><b style="color:#4ade80">${o.tp} (+$${(o.risk_usd*2).toFixed(0)})</b></div>
+    <div class="dm-box"><span>Đích Chốt Lời (+2.0R)</span><b style="color:#4ade80">${o.tp} (+$${tpExpected.toFixed(0)})</b></div>
     <div class="dm-box"><span>Kết Quả Tiền Thực Tế</span><b style="color:${pnlVal>=0?'#4ade80':'#f87171'}">${pnlVal>=0?'+':''}$${pnlVal.toFixed(0)} USD</b></div>
   `;
 

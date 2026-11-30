@@ -464,20 +464,19 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
         days = sorted(df_all["date_ny"].unique())
         for d_idx, d_val in enumerate(days):
             full_day = df_all[df_all["date_ny"] == d_val]
-            if "BTC" in ticker:
-                day_df = full_day[(full_day["hhmm"] >= 900) & (full_day["hhmm"] <= 1600)]
-                if len(day_df) < 15:
-                    day_df = full_day.tail(75)
-            else:
-                day_df = full_day[(full_day["hhmm"] >= 900) & (full_day["hhmm"] <= 1600)]
-                if len(day_df) < 12:
-                    continue
+            is_today = (d_idx == len(days) - 1)
+            day_df = full_day[(full_day["hhmm"] >= 900) & (full_day["hhmm"] <= 1600)]
+            if is_today and len(day_df) < 25:
+                # Show lead-in pre-market bars + live open bars so chart is never blank before 10:00 NY
+                day_df = full_day[full_day["hhmm"] <= 1600].tail(60)
+                if len(day_df) < 5:
+                    day_df = df_all.tail(60)
+            elif not is_today and len(day_df) < 12:
+                continue
             scanned = _scan_day_session(day_df, d_val, ticker, pt_val, short_sym, sym_label, method_key=method_key)
-            # If it is a past completed day and order is still PENDING, mark it EXPIRED
-            if d_idx < len(days) - 1 and scanned["order"] is not None and scanned["order"]["state"] == "PENDING":
+            if not is_today and scanned["order"] is not None and scanned["order"]["state"] == "PENDING":
                 scanned["order"]["state"] = "EXPIRED"
-            if d_idx == len(days) - 1:
-                results_by_sym[short_sym] = scanned
+            results_by_sym[short_sym] = scanned
             if scanned["order"] is not None and scanned["order"]["state"] != "EXPIRED":
                 ord_info = scanned["order"]
                 trade_id = f"{d_val}_{short_sym}_{ord_info['dir']}_{ord_info['entry']}"

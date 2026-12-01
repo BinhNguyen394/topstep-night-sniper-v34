@@ -301,44 +301,108 @@ def _dl_yf_bars(ticker: str, period: str) -> pd.DataFrame:
     return df
 
 
+def _dl_projectx_live_bars(sym: str) -> pd.DataFrame | None:
+    """When LOCAL_PROJECTX_API credentials exist on home Mac/Chromebook, pull exact 0-delay 5m bars from TopstepX."""
+    if IS_CLOUD_ENV:
+        return None
+    cfg = load_auto_exec_config()
+    if cfg.get("mode") != "LOCAL_PROJECTX_API" or not (cfg.get("projectx_api_key") and cfg.get("projectx_user")):
+        return None
+    try:
+        token, contract_id = _get_projectx_jwt_and_contract(cfg, sym)
+        base = cfg.get("projectx_api_base", "https://api.topstepx.com")
+        now_utc = pd.Timestamp.now(tz="UTC")
+        start_utc = (now_utc - pd.Timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        end_utc = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+        res = _projectx_post(
+            base,
+            "/api/History/retrieveBars",
+            {
+                "contractId": contract_id,
+                "live": False,
+                "startTime": start_utc,
+                "endTime": end_utc,
+                "unit": 2,
+                "unitNumber": 5,
+                "limit": 600,
+                "includePartialBar": True,
+            },
+            token=token,
+        )
+        bars = res.get("bars") or []
+        if not bars:
+            return None
+        df_px = pd.DataFrame(bars)
+        ts_col = "t" if "t" in df_px.columns else ("timestamp" if "timestamp" in df_px.columns else None)
+        if not ts_col:
+            return None
+        df_px.index = pd.to_datetime(df_px[ts_col], utc=True).dt.tz_convert("America/New_York")
+        rename_map = {"o": "open", "h": "high", "l": "low", "c": "close", "v": "volume"}
+        df_px = df_px.rename(columns=rename_map)[["open", "high", "low", "close", "volume"]].astype(float).sort_index()
+        return df_px
+    except Exception:
+        return None
+
+
 def _get_symbol_df(ticker: str) -> pd.DataFrame:
-    """Fast split-cache: download 60d history once/hour + lightweight 2d live tail & 0-delay ^NDX/^GSPC graft."""
+    """Fast split-cache: download 60d history once/hour + 2d live tail, clean ^NDX/^GSPC graft, and optional ProjectX 0-delay bars."""
     now = time.time()
     if ticker in RAW_DF_CACHE and (now - RAW_DF_TS.get(ticker, 0)) < 12.0:
         return RAW_DF_CACHE[ticker]
 
-    if ticker not in HIST_DF_CACHE or (now - HIST_DF_TS.get(ticker, 0)) > 3600.0:
-        hist_df = _dl_yf_bars(ticker, "60d")
-        hist_df = hist_df[hist_df.index >= pd.Timestamp("2026-10-08", tz="America/New_York")]
-        HIST_DF_CACHE[ticker] = hist_df
-        HIST_DF_TS[ticker] = now
+    try:
+        if ticker not in HIST_DF_CACHE or (now - HIST_DF_TS.get(ticker, 0)) > 3600.0:
+            hist_df = _dl_yf_bars(ticker, "60d")
+            hist_df = hist_df[hist_df.index >= pd.Timestamp("2026-10-08", tz="America/New_York")]
+            HIST_DF_CACHE[ticker] = hist_df
+            HIST_DF_TS[ticker] = now
 
-    base_hist = HIST_DF_CACHE[ticker]
-    tail_df = _dl_yf_bars(ticker, "2d")
-    df = pd.concat([base_hist, tail_df])
-    df = df[~df.index.duplicated(keep="last")].sort_index()
-    df = df[df.index >= pd.Timestamp("2026-10-08", tz="America/New_York")]
+        base_hist = HIST_DF_CACHE[ticker]
+        tail_df = _dl_yf_bars(ticker, "2d")
+        df = pd.concat([base_hist, tail_df])
+        df = df[~df.index.duplicated(keep="last")].sort_index()
+        df = df[df.index >= pd.Timestamp("2026-10-08", tz="America/New_York")]
 
-    # Eliminate 10-minute free CME delay during live US session by grafting 0-delay ^NDX / ^GSPC + rolling futures basis
-    rt_map = {"NQ=F": "^NDX", "ES=F": "^GSPC"}
-    if ticker in rt_map:
-        try:
-            ix = _dl_yf_bars(rt_map[ticker], "2d")
-            common = df.index.intersection(ix.index)
-            if len(common) >= 5:
-                basis = float((df.loc[common, "close"] - ix.loc[common, "close"]).tail(12).median())
-                newer = ix[ix.index > df.index[-1]].copy()
-                if len(newer) > 0:
-                    for col in ("open", "high", "low", "close"):
-                        newer[col] = ((newer[col] + basis) * 4.0).round() / 4.0
-                    df = pd.concat([df, newer])
-        except Exception:
-            pass
+        # If running on home Mac/Chromebook with ProjectX API enabled, overlay genuine 0-delay CME TopstepX bars
+        short_sym = "MNQ" if "NQ" in ticker else "MES"
+        px_bars = _dl_projectx_live_bars(short_sym)
+        if px_bars is not None and len(px_bars) > 0:
+            df = pd.concat([df, px_bars])
+            df = df[~df.index.duplicated(keep="last")].sort_index()
+        else:
+            # Eliminate 10-minute free Yahoo CME delay cleanly using completed bars basis & futures median volume
+            rt_map = {"NQ=F": "^NDX", "ES=F": "^GSPC"}
+            if ticker in rt_map and len(df) >= 15:
+                try:
+                    ix = _dl_yf_bars(rt_map[ticker], "2d")
+                    common = df.index.intersection(ix.index)
+                    # Exclude the final partial/delayed NQ=F bar when estimating futures-to-cash basis!
+                    common_closed = common[:-1] if len(common) >= 6 else common
+                    if len(common_closed) >= 5:
+                        basis = float((df.loc[common_closed, "close"] - ix.loc[common_closed, "close"]).tail(12).median())
+                        now_ny = pd.Timestamp.now(tz="America/New_York")
+                        # Drop the delayed partial final bar of NQ=F if ^NDX has fresher data at/after it
+                        last_fut_ts = df.index[-1]
+                        if (now_ny - last_fut_ts) < pd.Timedelta(minutes=25) and len(ix[ix.index >= last_fut_ts]) > 0:
+                            df = df.iloc[:-1]
+                        newer = ix[ix.index > df.index[-1]].copy()
+                        if len(newer) > 0:
+                            med_fut_vol = float(df["volume"].tail(12).median()) or 10000.0
+                            for col in ("open", "high", "low", "close"):
+                                newer[col] = ((newer[col] + basis) * 4.0).round() / 4.0
+                            newer["volume"] = med_fut_vol
+                            df = pd.concat([df, newer])
+                except Exception:
+                    pass
 
-    df_prep = prepare_session_dataframe(df)
-    RAW_DF_CACHE[ticker] = df_prep
-    RAW_DF_TS[ticker] = now
-    return df_prep
+        df_prep = prepare_session_dataframe(df)
+        RAW_DF_CACHE[ticker] = df_prep
+        RAW_DF_TS[ticker] = now
+        return df_prep
+    except Exception:
+        if ticker in RAW_DF_CACHE:
+            return RAW_DF_CACHE[ticker]
+        raise
 
 
 def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float, short_sym: str, sym_label: str, method_key: str = "V34_SAFE", is_live_today: bool = False) -> dict:
@@ -377,7 +441,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
 
     for i in range(3, len(day_df)):
         hm = int(hhmms[i])
-        t_vn_bar = (times_idx[i] + pd.Timedelta(hours=12)).strftime("%H:%M")
+        t_vn_bar = times_idx[i].tz_convert("Asia/Ho_Chi_Minh").strftime("%H:%M")
         h, l, c = float(highs[i]), float(lows[i]), float(closes[i])
         atr = max(float(atrs[i]), 1e-4)
         atr_slow = max(float(atrs_slow[i]), 1e-4)
@@ -466,6 +530,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                         pts_eod = (c - active_order["entry"]) if active_order["dir"] == "LONG" else (active_order["entry"] - c)
                         pnl_eod = round(pts_eod * pt_val * active_order["micros"] - active_order["micros"] * 2.20, 2)
                         active_order["realized_usd"] = pnl_eod
+                        active_order["closed_eod"] = True
                         active_order["state"] = "CLOSED_TP" if pnl_eod > 25.0 else ("CLOSED_SL" if pnl_eod < -25.0 else "BREAKEVEN")
                         timeline_events.append({
                             "time_vn": t_vn_bar,
@@ -527,6 +592,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                         pts_eod = (c - active_order["entry"]) if active_order["dir"] == "LONG" else (active_order["entry"] - c)
                         pnl_eod = round(pts_eod * pt_val * active_order["micros"] - active_order["micros"] * 2.20, 2)
                         active_order["realized_usd"] = pnl_eod
+                        active_order["closed_eod"] = True
                         active_order["state"] = "CLOSED_TP" if pnl_eod > 25.0 else ("CLOSED_SL" if pnl_eod < -25.0 else "BREAKEVEN")
                         timeline_events.append({
                             "time_vn": t_vn_bar,
@@ -633,7 +699,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
 
     bars_out = []
     for idx_b, (ts, row) in enumerate(day_df.iterrows()):
-        t_vn = ts + pd.Timedelta(hours=12)
+        t_vn = ts.tz_convert("Asia/Ho_Chi_Minh")
         bars_out.append(
             {
                 "time_ny": ts.strftime("%m-%d %H:%M"),
@@ -748,12 +814,13 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
                     ord_p["state"] = "EXPIRED"
                 elif ord_p["state"] == "OPEN":
                     last_c = float(day_df["close"].iloc[-1])
-                    last_t_vn = (day_df.index[-1] + pd.Timedelta(hours=12)).strftime("%H:%M")
+                    last_t_vn = day_df.index[-1].tz_convert("Asia/Ho_Chi_Minh").strftime("%H:%M")
                     pts_eod = (last_c - ord_p["entry"]) if ord_p["dir"] == "LONG" else (ord_p["entry"] - last_c)
                     pnl_eod = round(pts_eod * pt_val * ord_p["micros"] - ord_p["micros"] * 2.20, 2)
                     ord_p["realized_usd"] = pnl_eod
                     ord_p["exit_time_vn"] = last_t_vn
                     ord_p["exit_ts"] = str(day_df.index[-1])
+                    ord_p["closed_eod"] = True
                     ord_p["state"] = "CLOSED_TP" if pnl_eod > 25.0 else ("CLOSED_SL" if pnl_eod < -25.0 else "BREAKEVEN")
                     scanned["timeline"].append({
                         "time_vn": last_t_vn,
@@ -943,8 +1010,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="nav-tabs">
     <div class="tab-group">
       <button class="tab-btn active" id="tabBtnLive" onclick="switchTab('LIVE')">📡 TAB 1: 2 BIỂU ĐỒ LIVE SONG SONG & GIẢI THÍCH 4 BƯỚC</button>
-      <button class="tab-btn" id="tabBtnJournal" onclick="switchTab('JOURNAL')">📜 TAB 2: NHẬT KÝ 30 NGÀY & MỔ XẺ CHI TIẾT TỪNG LỆNH (<span id="journalCountBadge">0</span>)</button>
-      <button class="tab-btn" id="tabBtnAuto" onclick="switchTab('AUTO')" style="border-color:#22c55e; color:#4ade80;">⚡ TAB 3: TỰ ĐỘNG MÚC LỆNH TOPSTEPX (2 CƠ CHẾ)</button>
+      <button class="tab-btn" id="tabBtnJournal" onclick="switchTab('JOURNAL')">📜 TAB 2: NHẬT KÝ TỪ 08/10 & MỔ XẺ CHI TIẾT TỪNG LỆNH (<span id="journalCountBadge">0</span>)</button>
+      <button class="tab-btn" id="tabBtnAuto" onclick="switchTab('AUTO')" style="border-color:#22c55e; color:#4ade80;">⚡ TAB 3: TỰ ĐỘNG MÚC LỆNH TOPSTEPX & TELEGRAM</button>
     </div>
     <div style="display:flex; gap:8px;">
       <button class="glossary-btn" onclick="toggleGlossary()">💡 Giải Thích Thuật Ngữ Cho Người Mới (30s đọc hiểu ngay)</button>
@@ -978,12 +1045,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- Top Account Summary Strip (30-Day Real Performance of Selected Method) -->
+  <!-- Top Account Summary Strip (Campaign Performance from 2026-10-08 under Topstep 50K Rules) -->
   <div class="acct-strip">
-    <div class="acct-card"><div class="lbl">Số Dư Topstep 50K (30 Ngày Qua)</div><div class="val" id="stBal" style="color:var(--green);">$50,000</div></div>
-    <div class="acct-card"><div class="lbl">Lãi Ròng 30 Ngày / Mục Tiêu +$3,000</div><div class="val" id="stProg">$0 / $3,000</div></div>
-    <div class="acct-card"><div class="lbl">Đệm An Toàn Chống Cháy (-$2,000)</div><div class="val" id="stDd" style="color:var(--blue);">$2,000 còn lại</div></div>
-    <div class="acct-card"><div class="lbl">Tổng Kết Lệnh (30 Ngày Qua)</div><div class="val" id="stWL">0 Thắng - 0 Hòa - 0 Thua</div></div>
+    <div class="acct-card"><div class="lbl">Số Dư Topstep 50K (Từ 08/10)</div><div class="val" id="stBal" style="color:var(--green);">$50,000</div></div>
+    <div class="acct-card"><div class="lbl">Lãi Ròng Chiến Dịch / Mục Tiêu +$3,000</div><div class="val" id="stProg">$0 / $3,000</div></div>
+    <div class="acct-card"><div class="lbl">Đệm An Toàn EOD MLL (Khóa $50K)</div><div class="val" id="stDd" style="color:var(--blue);">$2,000 còn lại</div></div>
+    <div class="acct-card"><div class="lbl">Tổng Kết Lệnh (Từ 08/10)</div><div class="val" id="stWL">0 Thắng - 0 Hòa - 0 Thua</div></div>
   </div>
 
   <!-- ==================== TAB 1: SIDE-BY-SIDE LIVE CHARTS ==================== -->
@@ -1017,7 +1084,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="journal-layout" id="journalTabView">
     <div class="j-list-card">
       <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:8px;">
-        <h3 style="font-size:14px; color:var(--gold);">📜 NHẬT KÝ LỆNH 30 NGÀY QUA</h3>
+        <h3 style="font-size:14px; color:var(--gold);">📜 NHẬT KÝ LỆNH TỪ 08/10</h3>
         <select id="journalFilterSym" onchange="updateStatsAndJournal()" style="background:#1e293b; color:#fff; border:1px solid #334155; padding:4px 8px; border-radius:6px; font-size:12px;">
           <option value="TOPSTEP">Cặp Song Sát Topstep (MNQ + MES)</option>
           <option value="MNQ">Chỉ MNQ (NAS100)</option>
@@ -1311,20 +1378,23 @@ function updateStatsAndJournal() {
   document.getElementById('journalCountBadge').textContent = `${filtered.length} lệnh`;
 
   let netSum = 0, w = 0, be = 0, l = 0, openCnt = 0;
-  filtered.forEach(({item}) => {
+  let runningBal = 50000, peakEod = 50000;
+  [...filtered].reverse().forEach(({item}) => {
     const o = item.order;
-    if (o.state === 'CLOSED_TP') { w++; netSum += (o.realized_usd || 0); }
-    else if (o.state === 'BREAKEVEN') { be++; netSum += (o.realized_usd || 0); }
-    else if (o.state === 'CLOSED_SL') { l++; netSum += (o.realized_usd || 0); }
-    else if (o.state === 'OPEN') { openCnt++; netSum += (o.floating_usd || 0); }
+    if (o.state === 'CLOSED_TP') { w++; runningBal += (o.realized_usd || 0); }
+    else if (o.state === 'BREAKEVEN') { be++; runningBal += (o.realized_usd || 0); }
+    else if (o.state === 'CLOSED_SL') { l++; runningBal += (o.realized_usd || 0); }
+    else if (o.state === 'OPEN') { openCnt++; runningBal += (o.floating_usd || 0); }
+    if (runningBal > peakEod) peakEod = runningBal;
   });
-
-  const curBal = 50000 + netSum;
-  const ddRem = Math.max(0, 2000 + Math.min(0, netSum));
+  netSum = runningBal - 50000;
+  const mllFloor = Math.min(50000, peakEod - 2000);
+  const curBal = runningBal;
+  const ddRem = Math.max(0, curBal - mllFloor);
   document.getElementById('stBal').textContent = `$${curBal.toLocaleString('en-US', {maximumFractionDigits:0})}`;
   document.getElementById('stBal').style.color = netSum >= 0 ? '#4ade80' : '#f87171';
   document.getElementById('stProg').textContent = `${netSum>=0?'+':''}$${netSum.toFixed(0)} / $3,000`;
-  document.getElementById('stDd').textContent = `$${ddRem.toFixed(0)} an toàn`;
+  document.getElementById('stDd').textContent = `$${ddRem.toFixed(0)} (MLL $${mllFloor.toLocaleString('en-US', {maximumFractionDigits:0})})`;
   const openSuffix = openCnt > 0 ? ` - ${openCnt} Đang chạy` : '';
   document.getElementById('stWL').textContent = `${w} Thắng - ${be} Hòa - ${l} Thua${openSuffix} (= ${filtered.length} lệnh)`;
 
@@ -1344,9 +1414,9 @@ function renderJournalList() {
     const o = item.order;
     const isSel = (idx === selectedJournalIdx);
     let badgeColor = '#facc15', statusTxt = o.state;
-    if (o.state === 'CLOSED_TP') { badgeColor = '#4ade80'; statusTxt = `THẮNG +2R (+$${o.realized_usd.toFixed(0)})`; }
+    if (o.state === 'CLOSED_TP') { badgeColor = '#4ade80'; statusTxt = `${o.closed_eod ? 'THẮNG EOD' : 'THẮNG +2R'} (+$${o.realized_usd.toFixed(0)})`; }
     else if (o.state === 'BREAKEVEN') { badgeColor = '#fde047'; statusTxt = `HÒA VỐN (+$${o.realized_usd.toFixed(0)})`; }
-    else if (o.state === 'CLOSED_SL') { badgeColor = '#f87171'; statusTxt = `CẮT LỖ -1R (${o.realized_usd.toFixed(0)}$)`; }
+    else if (o.state === 'CLOSED_SL') { badgeColor = '#f87171'; statusTxt = `${o.closed_eod ? 'ĐÓNG EOD' : 'CẮT LỖ -1R'} (${o.realized_usd.toFixed(0)}$)`; }
     else if (o.state === 'OPEN') { badgeColor = '#38bdf8'; statusTxt = `ĐANG CHẠY (${(o.floating_usd||0)>=0?'+':''}$${(o.floating_usd||0).toFixed(0)})`; }
 
     return `

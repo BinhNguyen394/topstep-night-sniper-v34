@@ -37,7 +37,7 @@ HIST_DF_CACHE: dict = {}
 HIST_DF_TS: dict = {}
 DISPATCHED_EVENTS: set[str] = set()
 EXEC_LOG_HISTORY: list[dict] = []
-PROJECTX_SESSION_CACHE: dict = {"token": "", "ts": 0.0, "contracts": {}}
+PROJECTX_SESSION_CACHE: dict = {"token": "", "ts": 0.0, "contracts": {}, "active_orders": {}}
 
 
 def _round_tick(price: float, tick: float = 0.25) -> float:
@@ -115,7 +115,8 @@ def _get_projectx_jwt_and_contract(cfg: dict, sym: str) -> tuple[str, str]:
 def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, date_str: str, is_test: bool = False) -> dict:
     """Send instant Telegram signal + (ONLY from personal local Mac IP) optionally execute via official ProjectX Gateway API."""
     cfg = load_auto_exec_config()
-    event_key = f"{date_str}_{sym}_{action_type}_{order_dict.get('entry')}_{order_dict.get('sl')}"
+    key_sl = order_dict.get("orig_sl", order_dict.get("sl")) if action_type == "PLACE_LIMIT" else order_dict.get("sl")
+    event_key = f"{date_str}_{sym}_{action_type}_{order_dict.get('entry')}_{key_sl}"
     if not is_test and event_key in DISPATCHED_EVENTS:
         return {"status": "ALREADY_DISPATCHED", "event_key": event_key}
     if not is_test:
@@ -155,14 +156,16 @@ def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, dat
         if IS_CLOUD_ENV:
             results["projectx_api"] = "BLOCKED_ON_CLOUD_IP (Luật Topstep cấm bắn lệnh từ Cloud/VPS — hãy bật trên máy Mac!)"
         elif is_test:
-            results["projectx_api"] = "TEST_DRY_RUN_VALIDATED (Payload chuẩn ProjectX 0.25 tick)"
+            results["projectx_api"] = "TEST_DRY_RUN_VALIDATED (Chuẩn ProjectX 0.25 tick + Auto SL/TP + Auto BE + Auto Cancel/EOD)"
         elif cfg.get("projectx_api_key") and cfg.get("projectx_user") and cfg.get("account_id"):
             try:
                 token, contract_id = _get_projectx_jwt_and_contract(cfg, sym)
                 base = cfg.get("projectx_api_base", "https://api.topstepx.com")
+                acct_id = int(cfg["account_id"])
+                day_sym_key = f"{date_str}_{sym}"
                 if action_type == "PLACE_LIMIT":
                     order_body = {
-                        "accountId": int(cfg["account_id"]),
+                        "accountId": acct_id,
                         "contractId": contract_id,
                         "type": 1,  # Limit
                         "side": 0 if payload["direction"] == "LONG" else 1,
@@ -173,9 +176,36 @@ def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, dat
                         "customTag": event_key[:40],
                     }
                     res_px = _projectx_post(base, "/api/Order/place", order_body, token=token)
-                    results["projectx_api"] = f"OK_ORDER_{res_px.get('orderId', res_px.get('errorCode'))}"
+                    oid = res_px.get("orderId")
+                    if oid:
+                        PROJECTX_SESSION_CACHE["active_orders"][day_sym_key] = oid
+                    results["projectx_api"] = f"OK_ORDER_{oid or res_px.get('errorCode')}"
+                elif action_type == "MOVE_SL_BREAKEVEN":
+                    open_res = _projectx_post(base, "/api/Order/searchOpen", {"accountId": acct_id}, token=token)
+                    moved_ids = []
+                    for wo in (open_res.get("orders") or []):
+                        if str(wo.get("contractId")) == contract_id and int(wo.get("type", 0)) in (4, 5):
+                            _projectx_post(base, "/api/Order/modify", {"accountId": acct_id, "orderId": wo["id"], "stopPrice": sl_p}, token=token)
+                            moved_ids.append(str(wo["id"]))
+                    results["projectx_api"] = f"MOVED_BE_{','.join(moved_ids) if moved_ids else 'NO_OPEN_SL'}"
                 elif action_type == "ORDER_EXPIRED":
-                    results["projectx_api"] = "CANCEL_ON_EXPIRY_READY"
+                    cancelled = []
+                    open_res = _projectx_post(base, "/api/Order/searchOpen", {"accountId": acct_id}, token=token)
+                    for wo in (open_res.get("orders") or []):
+                        if str(wo.get("contractId")) == contract_id:
+                            _projectx_post(base, "/api/Order/cancel", {"accountId": acct_id, "orderId": wo["id"]}, token=token)
+                            cancelled.append(str(wo["id"]))
+                    results["projectx_api"] = f"CANCELLED_{','.join(cancelled) if cancelled else 'NONE'}"
+                elif action_type in ("ORDER_CLOSED_TP", "ORDER_CLOSED_SL", "ORDER_BREAKEVEN"):
+                    open_res = _projectx_post(base, "/api/Order/searchOpen", {"accountId": acct_id}, token=token)
+                    for wo in (open_res.get("orders") or []):
+                        if str(wo.get("contractId")) == contract_id:
+                            _projectx_post(base, "/api/Order/cancel", {"accountId": acct_id, "orderId": wo["id"]}, token=token)
+                    pos_res = _projectx_post(base, "/api/Position/searchOpen", {"accountId": acct_id}, token=token)
+                    for wp in (pos_res.get("positions") or []):
+                        if str(wp.get("contractId")) == contract_id:
+                            _projectx_post(base, "/api/Position/closeContract", {"accountId": acct_id, "contractId": contract_id}, token=token)
+                    results["projectx_api"] = f"CLEANED_{action_type}"
                 else:
                     results["projectx_api"] = f"LOGGED_{action_type}"
             except Exception as e:
@@ -788,7 +818,6 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
             if st == "PENDING":
                 dispatch_live_order_action("PLACE_LIMIT", jt["sym"], o, jt["date"])
             elif st == "OPEN":
-                dispatch_live_order_action("PLACE_LIMIT", jt["sym"], o, jt["date"])
                 if o.get("be_moved"):
                     dispatch_live_order_action("MOVE_SL_BREAKEVEN", jt["sym"], o, jt["date"])
             elif st in ("CLOSED_TP", "CLOSED_SL", "BREAKEVEN", "EXPIRED"):

@@ -183,6 +183,19 @@ def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, dat
         else:
             results["projectx_api"] = "MISSING_CREDENTIALS"
 
+    # Auto-detect Telegram chat_id if bot token is saved and user already pressed Start on @topsteptrade_bot
+    if cfg.get("telegram_bot_token") and not cfg.get("telegram_chat_id"):
+        try:
+            upd_url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/getUpdates"
+            upd = json.loads(urllib.request.urlopen(upd_url, timeout=6).read().decode("utf-8"))
+            for item in reversed(upd.get("result", [])):
+                chat_obj = (item.get("message") or item.get("my_chat_member") or {}).get("chat", {})
+                if chat_obj.get("id"):
+                    cfg = save_auto_exec_config({"telegram_chat_id": str(chat_obj["id"])})
+                    break
+        except Exception:
+            pass
+
     # Instant Telegram Push Notification (safe on both Cloud 24/7 & Local Mac)
     if cfg.get("telegram_bot_token") and cfg.get("telegram_chat_id"):
         try:
@@ -1029,6 +1042,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
       <div style="display:flex; gap:10px; flex-wrap:wrap;">
         <button class="tab-btn" style="background:#059669; color:#fff; border-color:#34d399;" onclick="saveAutoConfig()">💾 Lưu Cấu Hình</button>
+        <button class="tab-btn" style="background:#7c3aed; color:#fff; border-color:#a855f7;" onclick="detectTelegramChat()">🔍 Tự Dò Chat ID</button>
         <button class="tab-btn" style="background:#0284c7; color:#fff; border-color:#38bdf8;" onclick="testFireOrder()">🚀 Bắn Thử Lệnh Nháp Qua Telegram</button>
         <span id="cfgSaveMsg" style="font-size:12.5px; color:#4ade80; align-self:center; font-weight:700;"></span>
       </div>
@@ -1180,6 +1194,15 @@ async function testFireOrder() {
   const d = await r.json();
   renderAutoExecPanel(d.config, d.logs, d.is_cloud_env, null, null);
   document.getElementById('cfgSaveMsg').textContent = '🚀 Đã bắn lệnh nháp xong! Kiểm tra Nhật ký & Telegram.';
+}
+
+async function detectTelegramChat() {
+  document.getElementById('cfgSaveMsg').textContent = '🔍 Đang quét tin nhắn từ @topsteptrade_bot...';
+  const r = await fetch('/api/detect_telegram_chat', {method:'POST'});
+  const d = await r.json();
+  _cfgLoadedOnce = false;
+  renderAutoExecPanel(d.config, d.logs, d.is_cloud_env, null, null);
+  document.getElementById('cfgSaveMsg').textContent = d.chat_id ? `✅ Đã bắt được Chat ID: ${d.chat_id}` : '⚠️ Chưa thấy tin nhắn — hãy mở @topsteptrade_bot bấm START rồi thử lại!';
 }
 
 function startWallClockTicker() {
@@ -1558,6 +1581,26 @@ class MentorRequestHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/auto_exec_config":
             cfg = save_auto_exec_config(body)
             data = json.dumps({"ok": True, "config": cfg, "logs": EXEC_LOG_HISTORY[:10], "is_cloud_env": IS_CLOUD_ENV}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(data)
+        elif parsed.path == "/api/detect_telegram_chat":
+            cfg = load_auto_exec_config()
+            found_id = cfg.get("telegram_chat_id", "")
+            if cfg.get("telegram_bot_token"):
+                try:
+                    upd_url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/getUpdates"
+                    upd = json.loads(urllib.request.urlopen(upd_url, timeout=8).read().decode("utf-8"))
+                    for item in reversed(upd.get("result", [])):
+                        chat_obj = (item.get("message") or item.get("my_chat_member") or {}).get("chat", {})
+                        if chat_obj.get("id"):
+                            found_id = str(chat_obj["id"])
+                            cfg = save_auto_exec_config({"telegram_chat_id": found_id})
+                            break
+                except Exception:
+                    pass
+            data = json.dumps({"ok": bool(found_id), "chat_id": found_id, "config": cfg, "logs": EXEC_LOG_HISTORY[:10], "is_cloud_env": IS_CLOUD_ENV}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()

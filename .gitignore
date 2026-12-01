@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 data/histdata/
 data/dukascopy/
+data/topstepx_auto_exec_config.json
 chromebook_bundle.tar.gz
 *.zip
 *.png

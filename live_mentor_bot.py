@@ -1,19 +1,15 @@
-"""Topstep 50K Live Trading & Decision-Explainer Terminal — Night Trend Sniper v3.4.
+"""Topstep 50K Live Trading & Decision-Explainer Terminal — Night Sniper v3.4 (Gold Standard).
 
-Features:
-1. Multi-Market Live Charts: `MNQ (NAS100)`, `MES (US500)`, and 24/7 `BTC-USD (Bitcoin)` (+ `MGC Vàng`).
-2. 4 Selectable Strategy Methods (Models):
-   - Method 1 (Recommended): v3.4 Chuẩn An Toàn (OR15 + VWAP + FVG Limit + No-Overlap + 1-Loss Stop, Max 6 Micro)
-   - Method 2 (Aggressive): v3.4 Dual Tấn Công (Chạy độc lập cả 2 mã, Trần 8 Micro)
-   - Method 3 (Capital Shield): v3.4 Bảo Toàn Vốn + DD-Scaling (Tự giảm 50% khối lượng khi Drawdown)
-   - Method 4 (Reversal Sweep): ICT Turtle Soup + Unicorn (Quét thanh khoản đỉnh/đáy OR15 + FVG đảo chiều)
-3. Beginner-friendly, jargon-free 4-Step Vietnamese explanation cards (fixed r3_text badge).
-4. Dedicated Tab 2: 30-Day Full Trade Journal & Trade Detail Inspector (25+ real trades across MNQ, MES, BTC).
+Locked Strategy:
+- Method: Night Sniper v3.4 Chuẩn An Toàn (OR15 + 4x EMA + Session VWAP + FVG Limit)
+- Markets: MNQ (NAS100) + MES (US500) with Strict Timestamp No-Overlap (MNQ priority) & 1-Loss Stop
+- Hard Risk Lock: Max Stop Loss -$200.00/trade (rounded to 0.25 CME tick), Max 6 Micros, BE +1.3R, TP +2.0R, EOD Flatten 15:45 NY.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -29,6 +25,7 @@ from src.data_loader import DATA_DIR
 from src.ict_detectors import compute_indicators, detect_fvg_at
 
 PORT = int(os.environ.get("PORT", "8765"))
+IS_CLOUD_ENV = bool(os.environ.get("RENDER") or os.environ.get("RENDER_EXTERNAL_URL"))
 LEDGER_PATH = DATA_DIR / "live_forward_test_log.json"
 EXEC_CONFIG_PATH = DATA_DIR / "topstepx_auto_exec_config.json"
 
@@ -36,27 +33,35 @@ LIVE_CACHE: dict = {}
 LIVE_CACHE_TS: dict = {}
 RAW_DF_CACHE: dict = {}
 RAW_DF_TS: dict = {}
+HIST_DF_CACHE: dict = {}
+HIST_DF_TS: dict = {}
 DISPATCHED_EVENTS: set[str] = set()
 EXEC_LOG_HISTORY: list[dict] = []
+PROJECTX_SESSION_CACHE: dict = {"token": "", "ts": 0.0, "contracts": {}}
+
+
+def _round_tick(price: float, tick: float = 0.25) -> float:
+    """Round price strictly to the CME futures minimum tick increment (0.25 for MNQ & MES)."""
+    return round(round(float(price) / tick) * tick, 2)
 
 
 def load_auto_exec_config() -> dict:
-    """Load TopstepX dual auto-execution config (Method 1: Cloud API/Webhook, Method 2: Free Browser Auto-Clicker, + Telegram)."""
+    """Load TopstepX execution config (Telegram + Local Mac ProjectX Gateway API + Cloud IP protection)."""
     default_cfg = {
-        "mode": os.environ.get("TOPSTEPX_MODE", "PAPER_WAIT"),  # PAPER_WAIT | CLOUD_API | BROWSER_BRIDGE | DUAL_BOTH
-        "projectx_api_url": os.environ.get("TOPSTEPX_API_URL", "https://api.topstepx.com/api/Order/place"),
+        "mode": os.environ.get("TOPSTEPX_MODE", "TELEGRAM_MANUAL"),  # TELEGRAM_MANUAL | LOCAL_PROJECTX_API
+        "projectx_api_base": os.environ.get("TOPSTEPX_API_URL", "https://api.topstepx.com"),
         "projectx_user": os.environ.get("TOPSTEPX_USER", ""),
         "projectx_api_key": os.environ.get("TOPSTEPX_API_KEY", ""),
-        "account_id": os.environ.get("TOPSTEPX_ACCOUNT_ID", "50K_COMBINE"),
-        "webhook_url": os.environ.get("TOPSTEPX_WEBHOOK_URL", ""),
+        "account_id": os.environ.get("TOPSTEPX_ACCOUNT_ID", ""),
         "telegram_bot_token": os.environ.get("TELEGRAM_BOT_TOKEN", ""),
         "telegram_chat_id": os.environ.get("TELEGRAM_CHAT_ID", ""),
-        "browser_bridge_enabled": True,
     }
     if EXEC_CONFIG_PATH.exists():
         try:
             saved = json.loads(EXEC_CONFIG_PATH.read_text(encoding="utf-8"))
-            default_cfg.update({k: v for k, v in saved.items() if v is not None})
+            for k, v in saved.items():
+                if v not in (None, ""):
+                    default_cfg[k] = v
         except Exception:
             pass
     return default_cfg
@@ -64,17 +69,7 @@ def load_auto_exec_config() -> dict:
 
 def save_auto_exec_config(new_cfg: dict) -> dict:
     cfg = load_auto_exec_config()
-    for k in (
-        "mode",
-        "projectx_api_url",
-        "projectx_user",
-        "projectx_api_key",
-        "account_id",
-        "webhook_url",
-        "telegram_bot_token",
-        "telegram_chat_id",
-        "browser_bridge_enabled",
-    ):
+    for k in ("mode", "projectx_api_base", "projectx_user", "projectx_api_key", "account_id", "telegram_bot_token", "telegram_chat_id"):
         if k in new_cfg:
             cfg[k] = new_cfg[k]
     try:
@@ -85,8 +80,40 @@ def save_auto_exec_config(new_cfg: dict) -> dict:
     return cfg
 
 
+def _projectx_post(base_url: str, path: str, body: dict, token: str = "") -> dict:
+    headers = {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "TopstepNightSniper/3.4"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(f"{base_url.rstrip('/')}{path}", data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _get_projectx_jwt_and_contract(cfg: dict, sym: str) -> tuple[str, str]:
+    """Authenticate via POST /api/Auth/loginKey (24h JWT) & resolve front-month contractId via /api/Contract/search."""
+    base = cfg.get("projectx_api_base", "https://api.topstepx.com")
+    now = time.time()
+    token = PROJECTX_SESSION_CACHE.get("token", "")
+    if not token or (now - PROJECTX_SESSION_CACHE.get("ts", 0.0)) > 18 * 3600:
+        auth_res = _projectx_post(base, "/api/Auth/loginKey", {"userName": cfg["projectx_user"], "apiKey": cfg["projectx_api_key"]})
+        if not auth_res.get("success") or not auth_res.get("token"):
+            raise RuntimeError(f"Auth failed: {auth_res}")
+        token = auth_res["token"]
+        PROJECTX_SESSION_CACHE["token"] = token
+        PROJECTX_SESSION_CACHE["ts"] = now
+
+    contracts = PROJECTX_SESSION_CACHE["contracts"]
+    if sym not in contracts:
+        c_res = _projectx_post(base, "/api/Contract/search", {"searchText": sym, "live": False}, token=token)
+        found = [c for c in (c_res.get("contracts") or []) if sym in str(c.get("name", "")).upper() or sym in str(c.get("id", "")).upper()]
+        if not found:
+            raise RuntimeError(f"Contract not found for {sym}")
+        contracts[sym] = str(found[0]["id"])
+    return token, contracts[sym]
+
+
 def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, date_str: str, is_test: bool = False) -> dict:
-    """Execute order via Mechanism 1 (Cloud API / Webhook) & queue for Mechanism 2 (Free Browser Auto-Clicker) + Telegram alert."""
+    """Send instant Telegram signal + (ONLY from personal local Mac IP) optionally execute via official ProjectX Gateway API."""
     cfg = load_auto_exec_config()
     event_key = f"{date_str}_{sym}_{action_type}_{order_dict.get('entry')}_{order_dict.get('sl')}"
     if not is_test and event_key in DISPATCHED_EVENTS:
@@ -94,70 +121,80 @@ def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, dat
     if not is_test:
         DISPATCHED_EVENTS.add(event_key)
 
+    entry_p = _round_tick(float(order_dict.get("entry", 0.0)))
+    sl_p = _round_tick(float(order_dict.get("sl", 0.0)))
+    tp_p = _round_tick(float(order_dict.get("tp", 0.0)))
+    be_p = _round_tick(float(order_dict.get("be_trig", 0.0)))
+    sl_ticks = max(1, int(round(abs(entry_p - sl_p) / 0.25)))
+    tp_ticks = max(1, int(round(abs(tp_p - entry_p) / 0.25)))
+
     payload = {
         "event_key": event_key,
         "timestamp_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-        "action": action_type,  # PLACE_LIMIT | MOVE_SL_BREAKEVEN | CANCEL_OR_FLATTEN
+        "action": action_type,
         "symbol": sym,
-        "account_id": cfg.get("account_id", "50K_COMBINE"),
+        "account_id": cfg.get("account_id", ""),
         "direction": order_dict.get("dir", "LONG"),
         "order_type": "LIMIT",
         "micros": int(order_dict.get("micros", 1)),
-        "entry_price": float(order_dict.get("entry", 0.0)),
-        "stop_loss": float(order_dict.get("sl", 0.0)),
-        "take_profit": float(order_dict.get("tp", 0.0)),
-        "breakeven_trigger": float(order_dict.get("be_trig", 0.0)),
+        "entry_price": entry_p,
+        "stop_loss": sl_p,
+        "take_profit": tp_p,
+        "breakeven_trigger": be_p,
+        "sl_ticks": sl_ticks,
+        "tp_ticks": tp_ticks,
         "max_risk_usd": float(order_dict.get("risk_usd", 200.0)),
         "expected_tp_usd": float(order_dict.get("tp_usd", 400.0)),
         "strategy": "Night_Sniper_v3.4_Safe_200SL",
     }
 
-    results = {"event_key": event_key, "mode": cfg["mode"], "cloud_api": "SKIPPED", "webhook": "SKIPPED", "telegram": "SKIPPED", "browser_bridge": "READY_IN_QUEUE"}
+    results = {"event_key": event_key, "mode": cfg["mode"], "projectx_api": "SKIPPED_MANUAL_MODE", "telegram": "SKIPPED"}
 
-    # 1. Mechanism 1A: Direct ProjectX / TopstepX REST API
-    if cfg.get("projectx_api_key") and cfg.get("mode") in ("CLOUD_API", "DUAL_BOTH") or (is_test and cfg.get("projectx_api_key")):
-        try:
-            req = urllib.request.Request(
-                cfg["projectx_api_url"],
-                data=json.dumps(payload).encode("utf-8"),
-                headers={
-                    "Content-Type": "application/json",
-                    "Authorization": f"Bearer {cfg['projectx_api_key']}",
-                    "X-ProjectX-User": cfg.get("projectx_user", ""),
-                    "User-Agent": "TopstepNightSniper/3.4",
-                },
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                results["cloud_api"] = f"HTTP_{resp.status}"
-        except Exception as e:
-            results["cloud_api"] = f"ERR: {str(e)[:80]}"
+    # Official ProjectX Gateway API execution — STRICTLY BLOCKED ON CLOUD/VPS IP to obey Topstep's Personal Device rule
+    if cfg.get("mode") == "LOCAL_PROJECTX_API":
+        if IS_CLOUD_ENV:
+            results["projectx_api"] = "BLOCKED_ON_CLOUD_IP (Luật Topstep cấm bắn lệnh từ Cloud/VPS — hãy bật trên máy Mac!)"
+        elif is_test:
+            results["projectx_api"] = "TEST_DRY_RUN_VALIDATED (Payload chuẩn ProjectX 0.25 tick)"
+        elif cfg.get("projectx_api_key") and cfg.get("projectx_user") and cfg.get("account_id"):
+            try:
+                token, contract_id = _get_projectx_jwt_and_contract(cfg, sym)
+                base = cfg.get("projectx_api_base", "https://api.topstepx.com")
+                if action_type == "PLACE_LIMIT":
+                    order_body = {
+                        "accountId": int(cfg["account_id"]),
+                        "contractId": contract_id,
+                        "type": 1,  # Limit
+                        "side": 0 if payload["direction"] == "LONG" else 1,
+                        "size": payload["micros"],
+                        "limitPrice": entry_p,
+                        "stopLossBracket": {"ticks": sl_ticks, "type": 4},
+                        "takeProfitBracket": {"ticks": tp_ticks, "type": 1},
+                        "customTag": event_key[:40],
+                    }
+                    res_px = _projectx_post(base, "/api/Order/place", order_body, token=token)
+                    results["projectx_api"] = f"OK_ORDER_{res_px.get('orderId', res_px.get('errorCode'))}"
+                elif action_type == "ORDER_EXPIRED":
+                    results["projectx_api"] = "CANCEL_ON_EXPIRY_READY"
+                else:
+                    results["projectx_api"] = f"LOGGED_{action_type}"
+            except Exception as e:
+                results["projectx_api"] = f"ERR: {str(e)[:90]}"
+        else:
+            results["projectx_api"] = "MISSING_CREDENTIALS"
 
-    # 2. Mechanism 1B: Custom Webhook (TradersPost / PickMyTrade / Custom Bridge)
-    if cfg.get("webhook_url"):
-        try:
-            req = urllib.request.Request(
-                cfg["webhook_url"],
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json", "User-Agent": "TopstepNightSniper/3.4"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                results["webhook"] = f"HTTP_{resp.status}"
-        except Exception as e:
-            results["webhook"] = f"ERR: {str(e)[:80]}"
-
-    # 3. Instant Telegram Push Notification
+    # Instant Telegram Push Notification (safe on both Cloud 24/7 & Local Mac)
     if cfg.get("telegram_bot_token") and cfg.get("telegram_chat_id"):
         try:
+            dir_vi = "MUA (BUY LIMIT)" if payload["direction"] == "LONG" else "BÁN (SELL LIMIT)"
             msg = (
-                f"🎯 *[TOPSTEP 50K NIGHT SNIPER v3.4]*\n"
-                f"• Hành động: *{action_type}*\n"
-                f"• Mã: *{sym}* | Chiều: *{payload['direction']} LIMIT ({payload['micros']} Micro)*\n"
-                f"• Giá vào Limit: `{payload['entry_price']}`\n"
-                f"• Cắt lỗ khóa cứng: `{payload['stop_loss']}` (`-${payload['max_risk_usd']:.0f}`)\n"
-                f"• Mốc kéo Hòa vốn (+1.3R): `{payload['breakeven_trigger']}`\n"
-                f"• Chốt lời (+2.0R): `{payload['take_profit']}` (`+${payload['expected_tp_usd']:.0f}`)"
+                f"🎯 *TOPSTEP 50K NIGHT SNIPER v3.4*\n"
+                f"• Trạng thái: *{action_type}*\n"
+                f"• Mã: *{sym}* | Lệnh: *{dir_vi} {payload['micros']} Micro*\n"
+                f"• Giá vào Limit: `{entry_p:.2f}`\n"
+                f"• Cắt lỗ khóa cứng: `{sl_p:.2f}` (`-${payload['max_risk_usd']:.0f}` | `{sl_ticks}` ticks)\n"
+                f"• Mốc kéo Hòa vốn (+1.3R): `{be_p:.2f}`\n"
+                f"• Chốt lời (+2.0R): `{tp_p:.2f}` (`+${payload['expected_tp_usd']:.0f}` | `{tp_ticks}` ticks)"
             )
             tg_url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/sendMessage"
             tg_data = json.dumps({"chat_id": cfg["telegram_chat_id"], "text": msg, "parse_mode": "Markdown"}).encode("utf-8")
@@ -171,7 +208,7 @@ def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, dat
         "time_vn": time.strftime("%H:%M:%S", time.localtime()),
         "action": action_type,
         "sym": sym,
-        "summary": f"{sym} {payload['direction']} {payload['micros']}M @ {payload['entry_price']} (SL: {payload['stop_loss']} [-${payload['max_risk_usd']:.0f}] | TP: {payload['take_profit']})",
+        "summary": f"{sym} {payload['direction']} {payload['micros']}M @ {entry_p:.2f} (SL: {sl_p:.2f} [-${payload['max_risk_usd']:.0f}] | TP: {tp_p:.2f})",
         "results": results,
         "payload": payload,
     }
@@ -207,12 +244,8 @@ def prepare_session_dataframe(df_raw: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def _get_symbol_df(ticker: str) -> pd.DataFrame:
-    """Fetch 60 days of 5m bars (anchored from 2026-10-28 so old trades never drop off) + graft 0-delay ^NDX / ^GSPC."""
-    now = time.time()
-    if ticker in RAW_DF_CACHE and (now - RAW_DF_TS.get(ticker, 0)) < 12.0:
-        return RAW_DF_CACHE[ticker]
-    raw = yf.download(tickers=ticker, period="60d", interval="5m", auto_adjust=False, progress=False, prepost=True)
+def _dl_yf_bars(ticker: str, period: str) -> pd.DataFrame:
+    raw = yf.download(tickers=ticker, period=period, interval="5m", auto_adjust=False, progress=False, prepost=True)
     if isinstance(raw.columns, pd.MultiIndex):
         raw.columns = [str(c[0]).lower() for c in raw.columns]
     else:
@@ -222,26 +255,39 @@ def _get_symbol_df(ticker: str) -> pd.DataFrame:
         df.index = df.index.tz_localize("UTC").tz_convert("America/New_York")
     else:
         df.index = df.index.tz_convert("America/New_York")
+    return df
+
+
+def _get_symbol_df(ticker: str) -> pd.DataFrame:
+    """Fast split-cache: download 60d history once/hour + lightweight 2d live tail & 0-delay ^NDX/^GSPC graft."""
+    now = time.time()
+    if ticker in RAW_DF_CACHE and (now - RAW_DF_TS.get(ticker, 0)) < 12.0:
+        return RAW_DF_CACHE[ticker]
+
+    if ticker not in HIST_DF_CACHE or (now - HIST_DF_TS.get(ticker, 0)) > 3600.0:
+        hist_df = _dl_yf_bars(ticker, "60d")
+        hist_df = hist_df[hist_df.index >= pd.Timestamp("2026-10-08", tz="America/New_York")]
+        HIST_DF_CACHE[ticker] = hist_df
+        HIST_DF_TS[ticker] = now
+
+    base_hist = HIST_DF_CACHE[ticker]
+    tail_df = _dl_yf_bars(ticker, "2d")
+    df = pd.concat([base_hist, tail_df])
+    df = df[~df.index.duplicated(keep="last")].sort_index()
     df = df[df.index >= pd.Timestamp("2026-10-08", tz="America/New_York")]
 
     # Eliminate 10-minute free CME delay during live US session by grafting 0-delay ^NDX / ^GSPC + rolling futures basis
     rt_map = {"NQ=F": "^NDX", "ES=F": "^GSPC"}
     if ticker in rt_map:
         try:
-            ix_raw = yf.download(tickers=rt_map[ticker], period="5d", interval="5m", auto_adjust=False, progress=False, prepost=True)
-            if isinstance(ix_raw.columns, pd.MultiIndex):
-                ix_raw.columns = [str(c[0]).lower() for c in ix_raw.columns]
-            else:
-                ix_raw.columns = [str(c).lower() for c in ix_raw.columns]
-            ix = ix_raw[["open", "high", "low", "close", "volume"]].dropna().copy()
-            ix.index = ix.index.tz_localize("UTC").tz_convert("America/New_York") if ix.index.tz is None else ix.index.tz_convert("America/New_York")
+            ix = _dl_yf_bars(rt_map[ticker], "2d")
             common = df.index.intersection(ix.index)
             if len(common) >= 5:
                 basis = float((df.loc[common, "close"] - ix.loc[common, "close"]).tail(12).median())
                 newer = ix[ix.index > df.index[-1]].copy()
                 if len(newer) > 0:
                     for col in ("open", "high", "low", "close"):
-                        newer[col] = (newer[col] + basis).round(2)
+                        newer[col] = ((newer[col] + basis) * 4.0).round() / 4.0
                     df = pd.concat([df, newer])
         except Exception:
             pass
@@ -252,13 +298,14 @@ def _get_symbol_df(ticker: str) -> pd.DataFrame:
     return df_prep
 
 
-def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float, short_sym: str, sym_label: str, method_key: str = "V34_SAFE") -> dict:
+def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float, short_sym: str, sym_label: str, method_key: str = "V34_SAFE", is_live_today: bool = False) -> dict:
     """Run selected strategy method on a single trading day's 5m DataFrame."""
     m_cfg = METHODS_META.get(method_key, METHODS_META["V34_SAFE"])
     risk_budget = float(m_cfg["risk_usd"])
     max_micros = int(m_cfg["max_micros"])
     mode = m_cfg["mode"]
     is_247 = "BTC" in ticker
+    now_ny = pd.Timestamp.now(tz="America/New_York")
 
     or15 = day_df[(day_df["hhmm"] >= 930) & (day_df["hhmm"] <= 940)]
     if is_247 and len(or15) < 2:
@@ -455,7 +502,8 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "text": f"Giá giảm đạt mốc an toàn (+1.3R = {active_order['be_trig']:,.2f}) -> Bot tự dời Cắt lỗ xuống {active_order['sl']:,.2f} (có hiệu lực từ nến kế tiếp). Lệnh này KHÔNG THỂ THUA!",
                         })
 
-        if active_order is None and in_window and not holiday_block and (atr >= 0.85 * atr_slow or is_247):
+        is_bar_closed = (not is_live_today) or (times_idx[i] + pd.Timedelta(minutes=5) <= now_ny)
+        if active_order is None and in_window and is_bar_closed and not holiday_block and (atr >= 0.85 * atr_slow or is_247):
             fvg = detect_fvg_at(highs, lows, atrs, i, min_atr_ratio=0.10 if is_247 else 0.12)
             if fvg is not None:
                 bull_m = bool(e200[i] >= e600[i] and e20[i] >= e60[i])
@@ -463,24 +511,28 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                 bull_ok = fvg.direction == "bullish" and bull_m and c > or_h and c > vwap
                 bear_ok = fvg.direction == "bearish" and bear_m and c < or_l and c < vwap
                 setup_tag = "Night Sniper OR15 + FVG"
-                max_sl_pts = (risk_budget - 2.20) / pt_val
+                max_sl_pts = math.floor(((risk_budget - 2.20) / pt_val) / 0.25) * 0.25
 
                 if bull_ok:
-                    ent = float(fvg.high)
+                    ent = _round_tick(float(fvg.high))
                     raw_sl = float(min(fvg.low, np.min(lows[max(0, i - 3) : i + 1])) - 0.15 * atr)
                     r_pts = ent - raw_sl
                     if 0.35 * atr <= r_pts <= 2.4 * atr:
-                        sl_pts = min(r_pts, max_sl_pts)
-                        sl = ent - sl_pts
+                        sl = _round_tick(max(_round_tick(raw_sl), ent - max_sl_pts))
+                        if sl >= ent:
+                            sl = _round_tick(ent - 0.25)
+                        sl_pts = ent - sl
+                        tp = _round_tick(ent + 2.0 * r_pts)
+                        be_trig = _round_tick(ent + 1.3 * r_pts)
                         micros = max(1, min(max_micros, int(risk_budget // (sl_pts * pt_val + 2.20))))
                         r_usd = round(micros * (sl_pts * pt_val + 2.20), 2)
-                        tp_usd = round(micros * (2.0 * r_pts * pt_val - 2.20), 2)
+                        tp_usd = round(micros * ((tp - ent) * pt_val - 2.20), 2)
                         active_order = {
                             "state": "PENDING", "dir": "LONG", "setup": setup_tag, "signal_idx": i, "signal_time_vn": t_vn_bar,
                             "signal_ts": str(times_idx[i]),
-                            "entry": round(ent, 2), "sl": round(sl, 2), "orig_sl": round(sl, 2),
-                            "tp": round(ent + 2.0 * r_pts, 2), "be_trig": round(ent + 1.3 * r_pts, 2),
-                            "fvg_low": round(float(fvg.low), 2), "fvg_high": round(float(fvg.high), 2),
+                            "entry": ent, "sl": sl, "orig_sl": sl,
+                            "tp": tp, "be_trig": be_trig,
+                            "fvg_low": _round_tick(float(fvg.low)), "fvg_high": _round_tick(float(fvg.high)),
                             "micros": micros, "risk_usd": r_usd, "tp_usd": tp_usd, "r_pts": round(sl_pts, 2),
                             "expiry": min(len(day_df) - 1, i + 10),
                             "floating_usd": 0.0, "realized_usd": 0.0,
@@ -489,24 +541,28 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "time_vn": t_vn_bar,
                             "tag": "ĐẶT LỆNH CHỜ MUA",
                             "color": "#facc15",
-                            "text": f"[{setup_tag}] Tạo hộp trống FVG [{fvg.low:,.2f} – {fvg.high:,.2f}]. Bot đặt lệnh chờ MUA (BUY LIMIT) {micros} Micro tại {ent:,.2f} | Cắt lỗ khóa cứng: {sl:,.2f} (-${r_usd:.0f}) | Chốt lời: {ent+2.0*r_pts:,.2f} (+${tp_usd:.0f}).",
+                            "text": f"[{setup_tag}] Tạo hộp trống FVG [{active_order['fvg_low']:,.2f} – {active_order['fvg_high']:,.2f}]. Bot đặt lệnh chờ MUA (BUY LIMIT) {micros} Micro tại {ent:,.2f} | Cắt lỗ khóa cứng: {sl:,.2f} (-${r_usd:.0f}) | Chốt lời: {tp:,.2f} (+${tp_usd:.0f}).",
                         })
                 elif bear_ok:
-                    ent = float(fvg.low)
+                    ent = _round_tick(float(fvg.low))
                     raw_sl = float(max(fvg.high, np.max(highs[max(0, i - 3) : i + 1])) + 0.15 * atr)
                     r_pts = raw_sl - ent
                     if 0.35 * atr <= r_pts <= 2.4 * atr:
-                        sl_pts = min(r_pts, max_sl_pts)
-                        sl = ent + sl_pts
+                        sl = _round_tick(min(_round_tick(raw_sl), ent + max_sl_pts))
+                        if sl <= ent:
+                            sl = _round_tick(ent + 0.25)
+                        sl_pts = sl - ent
+                        tp = _round_tick(ent - 2.0 * r_pts)
+                        be_trig = _round_tick(ent - 1.3 * r_pts)
                         micros = max(1, min(max_micros, int(risk_budget // (sl_pts * pt_val + 2.20))))
                         r_usd = round(micros * (sl_pts * pt_val + 2.20), 2)
-                        tp_usd = round(micros * (2.0 * r_pts * pt_val - 2.20), 2)
+                        tp_usd = round(micros * ((ent - tp) * pt_val - 2.20), 2)
                         active_order = {
                             "state": "PENDING", "dir": "SHORT", "setup": setup_tag, "signal_idx": i, "signal_time_vn": t_vn_bar,
                             "signal_ts": str(times_idx[i]),
-                            "entry": round(ent, 2), "sl": round(sl, 2), "orig_sl": round(sl, 2),
-                            "tp": round(ent - 2.0 * r_pts, 2), "be_trig": round(ent - 1.3 * r_pts, 2),
-                            "fvg_low": round(float(fvg.low), 2), "fvg_high": round(float(fvg.high), 2),
+                            "entry": ent, "sl": sl, "orig_sl": sl,
+                            "tp": tp, "be_trig": be_trig,
+                            "fvg_low": _round_tick(float(fvg.low)), "fvg_high": _round_tick(float(fvg.high)),
                             "micros": micros, "risk_usd": r_usd, "tp_usd": tp_usd, "r_pts": round(sl_pts, 2),
                             "expiry": min(len(day_df) - 1, i + 10),
                             "floating_usd": 0.0, "realized_usd": 0.0,
@@ -515,7 +571,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "time_vn": t_vn_bar,
                             "tag": "ĐẶT LỆNH CHỜ BÁN",
                             "color": "#facc15",
-                            "text": f"[{setup_tag}] Tạo hộp trống FVG [{fvg.low:,.2f} – {fvg.high:,.2f}]. Bot đặt lệnh chờ BÁN (SELL LIMIT) {micros} Micro tại {ent:,.2f} | Cắt lỗ khóa cứng: {sl:,.2f} (-${r_usd:.0f}) | Chốt lời: {ent-2.0*r_pts:,.2f} (+${tp_usd:.0f}).",
+                            "text": f"[{setup_tag}] Tạo hộp trống FVG [{active_order['fvg_low']:,.2f} – {active_order['fvg_high']:,.2f}]. Bot đặt lệnh chờ BÁN (SELL LIMIT) {micros} Micro tại {ent:,.2f} | Cắt lỗ khóa cứng: {sl:,.2f} (-${r_usd:.0f}) | Chốt lời: {tp:,.2f} (+${tp_usd:.0f}).",
                         })
 
     last = day_df.iloc[-1]
@@ -642,7 +698,7 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
                     day_df = df_all.tail(60)
             elif not is_today and len(day_df) < 12:
                 continue
-            scanned = _scan_day_session(day_df, d_val, ticker, pt_val, short_sym, sym_label, method_key=method_key)
+            scanned = _scan_day_session(day_df, d_val, ticker, pt_val, short_sym, sym_label, method_key=method_key, is_live_today=is_today)
             if not is_today and scanned["order"] is not None:
                 ord_p = scanned["order"]
                 if ord_p["state"] == "PENDING":
@@ -729,6 +785,7 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
         "method_key": method_key,
         "method_info": METHODS_META[method_key],
         "pair_mode": pair_mode,
+        "is_cloud_env": IS_CLOUD_ENV,
         "left": results_by_sym.get("MNQ"),
         "right": results_by_sym.get("MES"),
         "journal": all_journal_trades,
@@ -742,7 +799,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Topstep 50K Live Bot v3.4 — Đa Phương Pháp & Live 24/7 (MNQ / MES / BTC)</title>
+<title>Topstep 50K Night Sniper v3.4 — Thực Chiến Chuẩn Quỹ (MNQ + MES)</title>
 <style>
   :root { --bg: #060a12; --card: #0f172a; --card2: #090e1a; --border: #1e293b; --text: #f8fafc; --muted: #94a3b8; --green: #22c55e; --red: #ef4444; --blue: #38bdf8; --gold: #facc15; --purple: #a855f7; }
   * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
@@ -815,8 +872,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="brand">
       <div class="pulse-dot"></div>
       <div>
-        <h1>TRẠM BOT LIVE TRADE TOPSTEP 50K — ĐA PHƯƠNG PHÁP (MNQ / MES / BTC 24/7)</h1>
-        <div style="font-size:11.5px; color:#cbd5e1; margin-top:2px;">Quét nến chuẩn từng giây theo giờ sàn CME (:01s) • Giải thích dễ hiểu 4 bước • Hồ sơ mổ xẻ chi tiết từng lệnh</div>
+        <h1>TRẠM BOT TOPSTEP 50K CHUẨN THỰC CHIẾN — NIGHT SNIPER v3.4 (MNQ + MES)</h1>
+        <div style="font-size:11.5px; color:#cbd5e1; margin-top:2px;">Quét nến đóng cửa chuẩn từng giây (:01.5s) • Giá làm tròn chuẩn Tick 0.25 CME • Khóa SL -$200 • Đóng hết trước 03:45 VN</div>
       </div>
     </div>
     <div class="clock-pill" id="liveWallClock">Đang đồng bộ đồng hồ sàn CME...</div>
@@ -940,82 +997,89 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- ==================== TAB 3: TOPSTEPX AUTO-ORDER EXECUTOR (2 MECHANISMS + TELEGRAM) ==================== -->
+  <!-- ==================== TAB 3: TOPSTEPX EXECUTION & COMPLIANCE CENTER ==================== -->
   <div id="autoTabView" style="display:none; grid-template-columns: 1fr 1fr; gap: 12px;">
-    <!-- MECHANISM 1: CLOUD API / WEBHOOK 24/7 -->
+    <!-- PANEL 1: SAFE TELEGRAM + 1-CLICK COPY TICKET (100% COMPLIANT FOR COMBINE, XFA & LIVE FUNDED) -->
     <div class="sym-panel">
       <div class="sym-header">
-        <span class="sym-title" style="color:#4ade80;">☁️ CƠ CHẾ 1: CLOUD API / WEBHOOK TỰ MÚC 24/7 (Tắt Mac vẫn tự bắn lệnh)</span>
-        <span class="pill-ok" id="autoModeBadge">ĐANG CHỜ KÍCH HOẠT</span>
+        <span class="sym-title" style="color:#4ade80;">🛡️ CÁCH AN TOÀN NHẤT ($0 PHÍ API): TELEGRAM BÁO KÈO + PHIẾU LỆNH 0.25 TICK</span>
+        <span class="pill-ok" id="autoModeBadge">KHUYÊN DÙNG 100%</span>
       </div>
       <div style="font-size:12.5px; color:#cbd5e1; line-height:1.5; background:#090e1a; padding:10px 12px; border-radius:8px; border-left:3px solid #22c55e;">
-        <b>Cách hoạt động:</b> Ngay giây <code>:01.5s</code> khi xuất hiện hộp FVG đạt chuẩn, Server Cloud Render sẽ tự động bắn lệnh <b>LIMIT kèm Bracket OCO (SL khóa cứng -$200 & TP +2R)</b> thẳng vào tài khoản <b>TopstepX (ProjectX API)</b> hoặc qua <b>Webhook</b>, đồng thời bắn tin nhắn báo về <b>Telegram</b> của bạn!
+        <b>Tại sao cách này an toàn tuyệt đối cho gói $49?</b><br>
+        • Hợp lệ 100% trên cả <b>Combine, Express Funded (XFA) và Live Funded (LFA)</b>.<br>
+        • <b>$0 tốn phí mua API ProjectX</b> (~$29/tháng) và <b>0% rủi ro bot click nhầm mất SL</b> trên web.<br>
+        • Khi đóng nến <code>:01.5s</code> có kèo chuẩn, Cloud gửi thẳng phiếu lệnh vào <b>Telegram</b> của bạn (đã làm tròn chuẩn <code>0.25 tick</code> của sàn CME): bạn chỉ mất 5 giây nhập đúng số Micro, Limit, SL (-$200) và TP vào TopstepX!
       </div>
-      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px; margin-top:4px;">
+
+      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px;">
         <div>
-          <label style="font-size:11.5px; color:var(--gold); font-weight:700;">Chế độ Tự Động Thực Thi:</label>
-          <select id="cfgMode" style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #38bdf8; padding:8px; border-radius:6px; font-weight:700;">
-            <option value="PAPER_WAIT">🛡️ Chạy Sổ Cái Giả Lập + Sẵn Sàng Cầu Nối Trình Duyệt (Mặc định)</option>
-            <option value="CLOUD_API">☁️ Cơ Chế 1: Tự Bắn Lệnh Qua TopstepX / ProjectX API 24/7</option>
-            <option value="BROWSER_BRIDGE">🖥️ Cơ Chế 2: Tự Bấm Lệnh Miễn Phí $0 Trên Web TopstepX.com</option>
-            <option value="DUAL_BOTH">🔥 Chạy Song Song Cả Cơ Chế 1 + Cơ Chế 2 + Telegram</option>
-          </select>
-        </div>
-        <div>
-          <label style="font-size:11.5px; color:var(--gold); font-weight:700;">Mã Tài Khoản Topstep 50K (Account ID):</label>
-          <input id="cfgAccountId" type="text" placeholder="VD: 50K_COMBINE_01" style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
-        </div>
-        <div>
-          <label style="font-size:11.5px; color:var(--muted);">TopstepX / ProjectX Username:</label>
-          <input id="cfgUser" type="text" placeholder="Điền sau khi mua gói $49 TopstepX" style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
-        </div>
-        <div>
-          <label style="font-size:11.5px; color:var(--muted);">TopstepX / ProjectX API Key (Token):</label>
-          <input id="cfgApiKey" type="password" placeholder="Dán API Token ProjectX vào đây..." style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
-        </div>
-        <div style="grid-column: span 2;">
-          <label style="font-size:11.5px; color:var(--muted);">Hoặc Webhook URL (TradersPost / PickMyTrade / Custom Endpoint — Tùy chọn):</label>
-          <input id="cfgWebhook" type="text" placeholder="https://..." style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
-        </div>
-        <div>
-          <label style="font-size:11.5px; color:#38bdf8; font-weight:700;">📲 Telegram Bot Token (Báo kèo về điện thoại):</label>
+          <label style="font-size:11.5px; color:#38bdf8; font-weight:700;">📲 Telegram Bot Token (Từ @BotFather):</label>
           <input id="cfgTgToken" type="password" placeholder="VD: 7123456:AAH..." style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
         </div>
         <div>
-          <label style="font-size:11.5px; color:#38bdf8; font-weight:700;">📲 Telegram Chat ID:</label>
+          <label style="font-size:11.5px; color:#38bdf8; font-weight:700;">📲 Telegram Chat ID (Từ @userinfobot):</label>
           <input id="cfgTgChat" type="text" placeholder="VD: 123456789" style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
         </div>
       </div>
-      <div style="display:flex; gap:10px; margin-top:6px; flex-wrap:wrap;">
-        <button class="tab-btn" style="background:#059669; color:#fff; border-color:#34d399;" onclick="saveAutoConfig()">💾 Lưu Cấu Hình Tự Động Múc</button>
-        <button class="tab-btn" style="background:#0284c7; color:#fff; border-color:#38bdf8;" onclick="testFireOrder()">🚀 Bắn Thử 1 Lệnh Nháp (Test API / Telegram / Bridge)</button>
+
+      <div id="liveTicketCopyBox" style="background:#050811; border:1px solid #334155; border-radius:8px; padding:10px; font-family:monospace; font-size:12px; color:#fde047;">
+        ⏳ Chưa có lệnh đang chờ (PENDING) trong phiên hôm nay. Khi xuất hiện hộp FVG, phiếu copy từng giá trị (Limit / SL / TP / Micro) sẽ hiện tại đây!
+      </div>
+
+      <div style="display:flex; gap:10px; flex-wrap:wrap;">
+        <button class="tab-btn" style="background:#059669; color:#fff; border-color:#34d399;" onclick="saveAutoConfig()">💾 Lưu Cấu Hình</button>
+        <button class="tab-btn" style="background:#0284c7; color:#fff; border-color:#38bdf8;" onclick="testFireOrder()">🚀 Bắn Thử Lệnh Nháp Qua Telegram</button>
         <span id="cfgSaveMsg" style="font-size:12.5px; color:#4ade80; align-self:center; font-weight:700;"></span>
       </div>
-      <div class="timeline-box" style="margin-top:6px;">
-        <div style="font-size:12px; font-weight:800; color:var(--gold);">📡 NHẬT KÝ BẮN LỆNH TỰ ĐỘNG (AUTO-EXECUTION LOGS):</div>
-        <div id="execLogsBox" style="font-size:12px; color:var(--muted); display:flex; flex-direction:column; gap:6px;">Chưa có lệnh bắn thử nào trong phiên này.</div>
+
+      <div class="timeline-box">
+        <div style="font-size:12px; font-weight:800; color:var(--gold);">📡 NHẬT KÝ TÍN HIỆU & BẮN LỆNH (AUTO-EXECUTION LOGS):</div>
+        <div id="execLogsBox" style="font-size:12px; color:var(--muted); display:flex; flex-direction:column; gap:6px;">Chưa có tín hiệu bắn mới trong phiên này.</div>
       </div>
     </div>
 
-    <!-- MECHANISM 2: FREE $0 BROWSER AUTO-CLICKER FOR TOPSTEPX.COM -->
+    <!-- PANEL 2: OFFICIAL PROJECTX GATEWAY API (LOCAL MAC HOME IP ONLY) -->
     <div class="sym-panel">
       <div class="sym-header">
-        <span class="sym-title" style="color:#facc15;">🖥️ CƠ CHẾ 2: TỰ BẤM LỆNH TRỰC TIẾP TRÊN WEB TOPSTEPX.COM ($0 PHÍ API!)</span>
-        <span class="pill-ok">MIỄN PHÍ 100%</span>
+        <span class="sym-title" style="color:#facc15;">⚙️ TÙY CHỌN AUTO-API CHÍNH CHỦ PROJECTX (CHỈ CHẠY TỪ MÁY MAC IP NHÀ RIÊNG)</span>
+        <span class="pill-wait" id="cloudIpGuardBadge">Đang kiểm tra IP...</span>
       </div>
-      <div style="font-size:12.5px; color:#cbd5e1; line-height:1.5; background:#090e1a; padding:10px 12px; border-radius:8px; border-left:3px solid #facc15;">
-        <b>Ưu điểm tuyệt đối của Cơ Chế 2:</b> Không cần mua gói API $29/tháng của ProjectX! Khi bạn mở tab <code>https://topstepx.com</code> trên Chrome, đoạn script cầu nối bên dưới sẽ <b>tự động nối thẳng với Server Cloud Render của bạn mỗi 2 giây</b>: hễ có lệnh mới là nó <b>tự điền số Micro, Giá Limit, SL khóa cứng -$200, TP +2R và tự bấm nút Đặt Lệnh trên giao diện TopstepX</b> cho bạn!
+      <div style="font-size:12.5px; color:#cbd5e1; line-height:1.5; background:#090e1a; padding:10px 12px; border-radius:8px; border-left:3px solid #ef4444;">
+        <b>⚠️ Quy định BẮT BUỘC của Topstep (Tránh khóa tài khoản):</b><br>
+        1. Topstep <b>CẤM bắn lệnh từ Cloud/VPS</b> (Render/AWS) -> Hệ thống đã <b>tự khóa chặn</b> không cho Render Cloud tự gửi lệnh API.<br>
+        2. Nếu muốn chạy Auto-API hoàn toàn, bạn phải bật chế độ này trên <b>máy Mac ở nhà (`http://localhost:8765`)</b> và mua gói <b>ProjectX API Access</b> trên TopstepX (chỉ dùng cho Combine & XFA, không dùng khi lên Live Funded).
       </div>
-      <div style="font-size:12px; color:var(--blue); font-weight:800;">👉 Cách dùng cực dễ (chỉ mất 10 giây khi nào bạn mua gói $49 xong):</div>
-      <div style="font-size:12px; color:#cbd5e1; line-height:1.5;">
-        1. Mở tab đăng nhập <b>TopstepX.com</b> trên trình duyệt Chrome/Edge.<br>
-        2. Bấm nút <b>"📋 Copy Script Tự Bấm Lệnh TopstepX"</b> bên dưới (hoặc cài vào tiện ích Tampermonkey để nó tự chạy ngầm mỗi khi mở TopstepX).<br>
-        3. Dán vào Console (F12 -> Console) trên tab TopstepX: một hộp <b>"🤖 Night Sniper v3.4 Auto-Bridge"</b> màu xanh sẽ hiện ngay góc phải màn hình TopstepX và tự động múc lệnh từ Cloud!
+
+      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px;">
+        <div>
+          <label style="font-size:11.5px; color:var(--gold); font-weight:700;">Chế độ Bắn Lệnh:</label>
+          <select id="cfgMode" style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #38bdf8; padding:8px; border-radius:6px; font-weight:700;">
+            <option value="TELEGRAM_MANUAL">🛡️ Khuyên dùng: Báo Telegram + Nhập tay 5s ($0 phí)</option>
+            <option value="LOCAL_PROJECTX_API">⚡ Auto ProjectX API Chính Chủ (Chỉ từ máy Mac ở nhà)</option>
+          </select>
+        </div>
+        <div>
+          <label style="font-size:11.5px; color:var(--gold); font-weight:700;">Numeric Account ID TopstepX:</label>
+          <input id="cfgAccountId" type="text" placeholder="VD: 1234567 (Số ID tài khoản)" style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
+        </div>
+        <div>
+          <label style="font-size:11.5px; color:var(--muted);">TopstepX / ProjectX Username:</label>
+          <input id="cfgUser" type="text" placeholder="Username đăng nhập TopstepX" style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
+        </div>
+        <div>
+          <label style="font-size:11.5px; color:var(--muted);">ProjectX API Key (Settings -> API):</label>
+          <input id="cfgApiKey" type="password" placeholder="Dán API Key ProjectX..." style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
+        </div>
       </div>
-      <textarea id="browserBridgeScript" readonly style="width:100%; height:230px; background:#050811; color:#4ade80; border:1px solid #334155; border-radius:8px; padding:10px; font-family:monospace; font-size:11.5px; resize:vertical;"></textarea>
-      <div style="display:flex; gap:10px;">
-        <button class="tab-btn" style="background:#eab308; color:#000; border-color:#facc15;" onclick="copyBridgeScript()">📋 Copy Script Tự Bấm Lệnh TopstepX ($0 Phí API)</button>
-        <span id="copyBridgeMsg" style="font-size:12.5px; color:#fde047; align-self:center; font-weight:700;"></span>
+
+      <div style="background:#090e1a; border:1px solid #1e293b; border-radius:8px; padding:10px 12px; font-size:12px; line-height:1.55; color:#cbd5e1;">
+        <b style="color:var(--blue);">✅ Checklist 5 Luật Vàng Topstep 50K Đã Khóa Sẵn Trong Bot:</b><br>
+        • <b>Tài khoản 50K:</b> Mục tiêu <b>+$3,000</b> | Max Loss Limit EOD: <b>-$2,000</b> (khóa ở $50,000 khi đóng ngày đạt $52,000).<br>
+        • <b>Luật Consistency 55%:</b> 1 ngày không vượt quá <b>+$1,650</b> (Lệnh của bot thắng chuẩn ~+$400 -> cực kỳ an toàn!).<br>
+        • <b>Đóng hết trước giờ sàn (15:10 CT / 04:10 VN):</b> Bot tự cắt EOD lúc <b>03:45 VN (15:45 NY)</b> sớm hơn hạn 25 phút.<br>
+        • <b>Luật Tin Đỏ (News Trading):</b> Tránh bấm lệnh mới trong 10 phút quanh tin <b>FOMC, NFP, CPI, PPI</b>.<br>
+        • <b>Lưu ý Render Cloud Free:</b> Cấu hình nhập trên web Render sẽ reset khi Render restart — muốn giữ vĩnh viễn trên Cloud hãy dán `TELEGRAM_BOT_TOKEN` & `TELEGRAM_CHAT_ID` vào mục <i>Environment Variables</i> trên dashboard Render!
       </div>
     </div>
   </div>
@@ -1039,91 +1103,47 @@ function switchTab(tab) {
   if (tab === 'JOURNAL' && JOURNAL_DATA.length) {
     selectJournalTrade(selectedJournalIdx);
   }
-  if (tab === 'AUTO') {
-    populateBridgeScript();
-  }
 }
 
-function populateBridgeScript() {
-  const originUrl = window.location.origin;
-  const code = `// ==UserScript==
-// @name         TopstepX Night Sniper v3.4 Auto-Order Bridge ($0 API Fee)
-// @match        https://*.topstepx.com/*
-// @grant        none
-// ==/UserScript==
-(async function() {
-  const CLOUD_API = "${originUrl}/api/auto_bridge_signal";
-  let lastFilledKey = "";
-  const badge = document.createElement("div");
-  badge.style = "position:fixed;bottom:16px;right:16px;z-index:999999;background:#064e3b;color:#4ade80;border:2px solid #22c55e;padding:10px 14px;border-radius:10px;font-family:monospace;font-size:12.5px;font-weight:bold;box-shadow:0 6px 20px rgba(0,0,0,0.6);";
-  badge.innerHTML = "🤖 Night Sniper v3.4 Auto-Bridge: ĐANG KẾT NỐI CLOUD...";
-  document.body.appendChild(badge);
-
-  function setNativeInput(el, val) {
-    if (!el) return;
-    const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value").set;
-    setter.call(el, String(val));
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-  }
-
-  setInterval(async () => {
-    try {
-      const r = await fetch(CLOUD_API);
-      const d = await r.json();
-      if (!d || !d.latest_order) {
-        badge.innerHTML = "🟢 Night Sniper v3.4 Bridge: ĐANG RÌNH HỘP FVG (:01.5s)...";
-        return;
-      }
-      const p = d.latest_order.payload;
-      badge.innerHTML = \`🎯 TÍN HIỆU LIVE: \${p.symbol} \${p.direction} \${p.micros}M @ \${p.entry_price} | SL: \${p.stop_loss} (-$\${p.max_risk_usd}) | TP: \${p.take_profit}\`;
-      if (p.event_key !== lastFilledKey && (p.action === "PLACE_LIMIT" || p.action === "TEST_FIRE_LIMIT")) {
-        lastFilledKey = p.event_key;
-        const inputs = Array.from(document.querySelectorAll("input"));
-        const qtyInput = inputs.find(i => /qty|quantity|size|contracts/i.test(i.placeholder || i.name || i.id || ""));
-        const priceInput = inputs.find(i => /limit|price|entry/i.test(i.placeholder || i.name || i.id || ""));
-        setNativeInput(qtyInput, p.micros);
-        setNativeInput(priceInput, p.entry_price);
-        const btns = Array.from(document.querySelectorAll("button"));
-        const targetBtn = btns.find(b => p.direction === "LONG" ? /buy\\s*limit|buy/i.test(b.innerText) : /sell\\s*limit|sell/i.test(b.innerText));
-        if (targetBtn) targetBtn.click();
-        console.log("[Night Sniper v3.4 Auto-Executed on TopstepX]", p);
-      }
-    } catch (e) {
-      badge.innerHTML = "🟡 Night Sniper Bridge: Đang chờ mạng...";
-    }
-  }, 2000);
-})();`;
-  const el = document.getElementById('browserBridgeScript');
-  if (el) el.value = code;
-}
-
-function copyBridgeScript() {
-  populateBridgeScript();
-  const el = document.getElementById('browserBridgeScript');
-  el.select();
-  navigator.clipboard.writeText(el.value);
-  document.getElementById('copyBridgeMsg').textContent = '✅ Đã copy! Dán vào Console (F12) hoặc Tampermonkey trên tab TopstepX.com';
+function copyVal(txt, label) {
+  navigator.clipboard.writeText(String(txt));
+  const msg = document.getElementById('cfgSaveMsg');
+  if (msg) msg.textContent = `📋 Đã copy ${label}: ${txt}`;
 }
 
 let _cfgLoadedOnce = false;
-function renderAutoExecPanel(cfg, logs) {
+function renderAutoExecPanel(cfg, logs, isCloudEnv, leftSnap, rightSnap) {
+  const ipBadge = document.getElementById('cloudIpGuardBadge');
+  if (ipBadge) {
+    ipBadge.textContent = isCloudEnv ? '🔒 ĐANG Ở CLOUD: CHỈ BÁO TELEGRAM (CHẶN BẮN API)' : '🏠 ĐANG Ở MÁY MAC (HỢP LỆ CHẠY API)';
+    ipBadge.className = isCloudEnv ? 'pill-wait' : 'pill-ok';
+  }
+  const activeSnap = [leftSnap, rightSnap].find(s => s && s.order && (s.order.state === 'PENDING' || s.order.state === 'OPEN'));
+  const tBox = document.getElementById('liveTicketCopyBox');
+  if (tBox) {
+    if (activeSnap) {
+      const o = activeSnap.order;
+      tBox.innerHTML = `🎯 <b>KÈO LIVE: ${activeSnap.short_sym} ${o.dir} ${o.micros} Micro (${o.state})</b><br>
+        • Limit Entry: <b>${o.entry}</b> <button onclick="copyVal('${o.entry}','Entry')" style="padding:2px 6px;cursor:pointer;">Copy</button><br>
+        • Stop Loss (-$${o.risk_usd.toFixed(0)}): <b>${o.sl}</b> <button onclick="copyVal('${o.sl}','SL')" style="padding:2px 6px;cursor:pointer;">Copy</button><br>
+        • Take Profit (+$${(o.tp_usd||o.risk_usd*2).toFixed(0)}): <b>${o.tp}</b> <button onclick="copyVal('${o.tp}','TP')" style="padding:2px 6px;cursor:pointer;">Copy</button>`;
+    } else {
+      tBox.innerHTML = `🟢 Hiện tại phiên hôm nay chưa có lệnh đang treo. Khi có hộp FVG đóng nến lúc :01.5s, phiếu copy chuẩn 0.25 tick sẽ bật sáng tại đây!`;
+    }
+  }
   if (cfg && !_cfgLoadedOnce) {
     _cfgLoadedOnce = true;
-    document.getElementById('cfgMode').value = cfg.mode || 'PAPER_WAIT';
-    document.getElementById('cfgAccountId').value = cfg.account_id || '50K_COMBINE';
+    document.getElementById('cfgMode').value = cfg.mode || 'TELEGRAM_MANUAL';
+    document.getElementById('cfgAccountId').value = cfg.account_id || '';
     document.getElementById('cfgUser').value = cfg.projectx_user || '';
     document.getElementById('cfgApiKey').value = cfg.projectx_api_key || '';
-    document.getElementById('cfgWebhook').value = cfg.webhook_url || '';
     document.getElementById('cfgTgToken').value = cfg.telegram_bot_token || '';
     document.getElementById('cfgTgChat').value = cfg.telegram_chat_id || '';
   }
   if (cfg) {
     const modeMap = {
-      'PAPER_WAIT': '🛡️ SỔ CÁI + CẦU NỐI WEB',
-      'CLOUD_API': '☁️ TỰ MÚC QUA CLOUD API 24/7',
-      'BROWSER_BRIDGE': '🖥️ TỰ BẤM LỆNH WEB TOPSTEPX ($0)',
-      'DUAL_BOTH': '🔥 CHẠY SONG SONG CẢ 2 CƠ CHẾ'
+      'TELEGRAM_MANUAL': '🛡️ TELEGRAM + NHẬP TAY 5s ($0 PHÍ)',
+      'LOCAL_PROJECTX_API': isCloudEnv ? '🔒 ĐÃ CHẶN API TRÊN CLOUD' : '⚡ AUTO PROJECTX API (MÁY MAC)'
     };
     document.getElementById('autoModeBadge').textContent = modeMap[cfg.mode] || cfg.mode;
   }
@@ -1132,7 +1152,7 @@ function renderAutoExecPanel(cfg, logs) {
     box.innerHTML = logs.map(l => `
       <div class="tl-row" style="border-bottom:1px solid #1e293b; padding-bottom:4px;">
         <span class="tl-tag" style="background:#22c55e">${l.time_vn} • ${l.action}</span>
-        <span style="color:#f8fafc;"><b>${l.summary}</b> <span style="color:#38bdf8;">[API: ${l.results.cloud_api} | Webhook: ${l.results.webhook} | TG: ${l.results.telegram} | Bridge: ${l.results.browser_bridge}]</span></span>
+        <span style="color:#f8fafc;"><b>${l.summary}</b> <span style="color:#38bdf8;">[ProjectX API: ${l.results.projectx_api} | Telegram: ${l.results.telegram}]</span></span>
       </div>
     `).join('');
   }
@@ -1144,23 +1164,22 @@ async function saveAutoConfig() {
     account_id: document.getElementById('cfgAccountId').value,
     projectx_user: document.getElementById('cfgUser').value,
     projectx_api_key: document.getElementById('cfgApiKey').value,
-    webhook_url: document.getElementById('cfgWebhook').value,
     telegram_bot_token: document.getElementById('cfgTgToken').value,
     telegram_chat_id: document.getElementById('cfgTgChat').value,
   };
   const r = await fetch('/api/auto_exec_config', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
   const d = await r.json();
   _cfgLoadedOnce = false;
-  renderAutoExecPanel(d.config, d.logs);
-  document.getElementById('cfgSaveMsg').textContent = '✅ Đã lưu cấu hình tự động múc!';
+  renderAutoExecPanel(d.config, d.logs, d.is_cloud_env, null, null);
+  document.getElementById('cfgSaveMsg').textContent = '✅ Đã lưu cấu hình!';
 }
 
 async function testFireOrder() {
-  document.getElementById('cfgSaveMsg').textContent = '⏳ Đang bắn thử lệnh nháp...';
+  document.getElementById('cfgSaveMsg').textContent = '⏳ Đang test đường truyền...';
   const r = await fetch('/api/test_fire_order', {method:'POST'});
   const d = await r.json();
-  renderAutoExecPanel(d.config, d.logs);
-  document.getElementById('cfgSaveMsg').textContent = '🚀 Đã bắn lệnh nháp thành công! Kiểm tra nhật ký bên dưới.';
+  renderAutoExecPanel(d.config, d.logs, d.is_cloud_env, null, null);
+  document.getElementById('cfgSaveMsg').textContent = '🚀 Đã bắn lệnh nháp xong! Kiểm tra Nhật ký & Telegram.';
 }
 
 function startWallClockTicker() {
@@ -1453,7 +1472,7 @@ async function refreshAll() {
 
     renderSymbolPanel('left', data.left);
     renderSymbolPanel('right', data.right);
-    renderAutoExecPanel(data.auto_exec_config, data.exec_logs);
+    renderAutoExecPanel(data.auto_exec_config, data.exec_logs, data.is_cloud_env, data.left, data.right);
 
     JOURNAL_DATA = data.journal || [];
     // Automatically align journal filter if user switched to BTC pair
@@ -1538,7 +1557,7 @@ class MentorRequestHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/auto_exec_config":
             cfg = save_auto_exec_config(body)
-            data = json.dumps({"ok": True, "config": cfg, "logs": EXEC_LOG_HISTORY[:10]}).encode("utf-8")
+            data = json.dumps({"ok": True, "config": cfg, "logs": EXEC_LOG_HISTORY[:10], "is_cloud_env": IS_CLOUD_ENV}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
@@ -1548,14 +1567,14 @@ class MentorRequestHandler(BaseHTTPRequestHandler):
                 "dir": "LONG",
                 "micros": 2,
                 "entry": 27025.50,
-                "sl": 26976.50,
-                "tp": 27123.50,
-                "be_trig": 27089.20,
-                "risk_usd": 200.00,
-                "tp_usd": 391.60,
+                "sl": 26977.00,
+                "tp": 27122.50,
+                "be_trig": 27088.50,
+                "risk_usd": 198.40,
+                "tp_usd": 383.60,
             }
             dispatch_live_order_action("TEST_FIRE_LIMIT", "MNQ", dummy_order, time.strftime("%Y-%m-%d"), is_test=True)
-            data = json.dumps({"ok": True, "config": load_auto_exec_config(), "logs": EXEC_LOG_HISTORY[:10]}).encode("utf-8")
+            data = json.dumps({"ok": True, "config": load_auto_exec_config(), "logs": EXEC_LOG_HISTORY[:10], "is_cloud_env": IS_CLOUD_ENV}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
@@ -1590,5 +1609,5 @@ def _precision_clock_worker() -> None:
 if __name__ == "__main__":
     threading.Thread(target=_precision_clock_worker, daemon=True).start()
     server = HTTPServer(("0.0.0.0", PORT), MentorRequestHandler)
-    print(f"🚀 Topstep 50K Multi-Method Dual-Chart Live Bot v3.4 running 24/7 at http://localhost:{PORT}")
+    print(f"🚀 Topstep 50K Night Sniper v3.4 (MNQ + MES) running 24/7 at http://localhost:{PORT} (IS_CLOUD_ENV={IS_CLOUD_ENV})")
     server.serve_forever()

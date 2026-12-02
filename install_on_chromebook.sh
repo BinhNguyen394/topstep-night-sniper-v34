@@ -9,6 +9,12 @@ echo "=================================================================="
 echo "🚀 BẮT ĐẦU CÀI ĐẶT BOT NIGHT SNIPER v3.4 LÊN CHROMEBOOK (TRẠM TREO 24/7)"
 echo "=================================================================="
 
+# 0. Cài đặt git & curl nếu máy Chromebook mới chưa có
+if ! command -v git >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+    echo "📦 [0/4] Đang cài đặt git & curl..."
+    sudo apt-get update -y && sudo apt-get install -y git curl
+fi
+
 TARGET_DIR="$HOME/TRADE"
 
 # 1. Tải hoặc cập nhật mã nguồn mới nhất từ GitHub

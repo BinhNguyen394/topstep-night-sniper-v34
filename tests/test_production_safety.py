@@ -278,6 +278,54 @@ class TestProductionSafety(_IsolatedStateMixin, unittest.TestCase):
             bot.fetch_dual_live_and_journal()
             self.assertIn(("ORDER_EXPIRED", "MES"), dispatched_calls)
 
+    def test_projectx_be_missing_stop_fallback_and_live_bars_fallback(self) -> None:
+        today_ny = pd.Timestamp.now(tz="America/New_York").strftime("%Y-%m-%d")
+        bot.save_auto_exec_config({"mode": "LOCAL_PROJECTX_API", "account_id": "12345", "projectx_user": "usr", "projectx_api_key": "key"})
+        bot.PROJECTX_SESSION_CACHE = {"token": "jwt1", "ts": 9e9, "contracts": {"MNQ": "CON.F.US.MNQ.Z26"}, "contracts_ts": 9e9, "active_orders": {}}
+
+        order_be = {"dir": "LONG", "micros": 2, "entry": 20300.0, "sl": 20301.25, "orig_sl": 20260.0, "tp": 20380.0, "be_trig": 20352.0, "risk_usd": 164.4, "tp_usd": 315.6}
+        # If no Stop order is found in searchOpen while position is STILL open, must place a protective Stop at BE price!
+        with mock.patch.object(bot, "_projectx_post") as m_post:
+            placed_payloads = []
+            def track(base, path, body, token=None):
+                if path == "/api/Order/searchOpen":
+                    return {"success": True, "orders": []}
+                if path == "/api/Position/searchOpen":
+                    return {"success": True, "positions": [{"contractId": "CON.F.US.MNQ.Z26", "size": 2}]}
+                if path == "/api/Order/place":
+                    placed_payloads.append(body)
+                    return {"success": True, "errorCode": 0, "orderId": 9911}
+                raise AssertionError(path)
+            m_post.side_effect = track
+            res = bot.dispatch_live_order_action("MOVE_SL_BREAKEVEN", "MNQ", order_be, today_ny)
+            self.assertEqual(res["results"]["projectx_api"], "PLACED_BE_STOP_9911")
+            self.assertEqual(placed_payloads[0]["type"], 4)
+            self.assertEqual(placed_payloads[0]["side"], 1)  # Sell Stop for LONG
+            self.assertEqual(placed_payloads[0]["stopPrice"], 20301.25)
+
+        # Verify Position Brackets errorCode 2 guidance surfaces cleanly
+        order_err2 = dict(order_be, entry=20400.0)
+        with mock.patch.object(bot, "_projectx_post") as m_post:
+            m_post.side_effect = [
+                {"success": True, "orders": []},
+                {"success": True, "positions": []},
+                {"success": False, "errorCode": 2, "errorMessage": "Brackets cannot be used with Position Brackets"},
+            ]
+            res_err = bot.dispatch_live_order_action("PLACE_LIMIT", "MNQ", order_err2, today_ny)
+            self.assertIn("Auto OCO Brackets", res_err["results"]["projectx_api"])
+
+        # Verify _dl_projectx_live_bars retries live=True when live=False returns empty
+        with mock.patch.object(bot, "_projectx_post") as m_post:
+            m_post.side_effect = [
+                {"success": True, "bars": []},
+                {"success": True, "bars": [{"t": f"{today_ny}T14:30:00Z", "o": 20100.0, "h": 20105.0, "l": 20099.0, "c": 20104.0, "v": 500.0}]},
+            ]
+            df_px = bot._dl_projectx_live_bars("MNQ")
+            self.assertIsNotNone(df_px)
+            self.assertEqual(len(df_px), 1)
+            self.assertEqual(m_post.call_args_list[0].args[2]["live"], False)
+            self.assertEqual(m_post.call_args_list[1].args[2]["live"], True)
+
     def test_real_live_journal_topstep_50k_audit(self) -> None:
         """Audit actual current live journal output against every Topstep 50K compliance rule."""
         snap = bot.fetch_dual_live_and_journal(method_key="V34_SAFE", pair_mode="MNQ_MES")

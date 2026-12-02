@@ -330,8 +330,30 @@ def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, dat
                         if str(wo.get("contractId")) == contract_id and int(wo.get("type", 0)) in (4, 5):
                             _px_check_ok(_projectx_post(base, "/api/Order/modify", {"accountId": acct_id, "orderId": wo["id"], "stopPrice": sl_p}, token=token), "Order/modify")
                             moved_ids.append(str(wo["id"]))
-                    results["projectx_api"] = f"MOVED_BE_{','.join(moved_ids) if moved_ids else 'NO_OPEN_SL'}"
-                    px_tg_line = f"🛡️ ĐÃ DỜI SL VỀ HÒA VỐN TRÊN SÀN (`{results['projectx_api']}`)"
+                    if moved_ids:
+                        results["projectx_api"] = f"MOVED_BE_{','.join(moved_ids)}"
+                        px_tg_line = f"🛡️ ĐÃ DỜI SL VỀ HÒA VỐN TRÊN SÀN (`{results['projectx_api']}`)"
+                    else:
+                        pos_res = _px_check_ok(_projectx_post(base, "/api/Position/searchOpen", {"accountId": acct_id}, token=token), "Position/searchOpen")
+                        open_pos = [wp for wp in (pos_res.get("positions") or []) if str(wp.get("contractId")) == contract_id]
+                        if not open_pos:
+                            results["projectx_api"] = "CLOSED_BEFORE_BE"
+                            px_tg_line = "ℹ️ Vị thế đã chốt xong trên sàn trước nhịp kéo Hòa vốn"
+                        else:
+                            pos_sz = abs(int(open_pos[0].get("size", payload["micros"]) or payload["micros"]))
+                            stop_body = {
+                                "accountId": acct_id,
+                                "contractId": contract_id,
+                                "type": 4,
+                                "side": 1 if payload["direction"] == "LONG" else 0,
+                                "size": pos_sz,
+                                "stopPrice": sl_p,
+                                "customTag": f"BE_{event_key}"[:40],
+                            }
+                            res_be_stop = _px_check_ok(_projectx_post(base, "/api/Order/place", stop_body, token=token), "Order/place(BE_STOP)")
+                            be_oid = res_be_stop.get("orderId")
+                            results["projectx_api"] = f"PLACED_BE_STOP_{be_oid}"
+                            px_tg_line = f"🛡️ ĐÃ ĐẶT BỔ SUNG STOP HÒA VỐN (`Order #{be_oid}` @ `{sl_p:.2f}`)"
                 elif action_type == "ORDER_EXPIRED":
                     cancelled = []
                     open_res = _px_check_ok(_projectx_post(base, "/api/Order/searchOpen", {"accountId": acct_id}, token=token), "Order/searchOpen")
@@ -355,8 +377,11 @@ def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, dat
                 else:
                     results["projectx_api"] = f"LOGGED_{action_type}"
             except Exception as e:
-                results["projectx_api"] = f"ERR: {str(e)[:120]}"
-                px_tg_line = f"❌ *CẢNH BÁO LỖI BẮN LỆNH TOPSTEPX:* `{str(e)[:120]}`"
+                err_txt = str(e)
+                if "position brackets" in err_txt.lower() or "brackets cannot be used" in err_txt.lower():
+                    err_txt += " -> Bắt buộc vào TopstepX Settings > Risk Settings > Switch to Auto OCO Brackets!"
+                results["projectx_api"] = f"ERR: {err_txt[:180]}"
+                px_tg_line = f"❌ *CẢNH BÁO LỖI BẮN LỆNH TOPSTEPX:* `{err_txt[:180]}`"
         else:
             results["projectx_api"] = "MISSING_CREDENTIALS"
             px_tg_line = "❌ *THIẾU THÔNG TIN API:* Chưa điền đủ Account ID / Username / API Key!"
@@ -455,24 +480,31 @@ def _dl_projectx_live_bars(sym: str) -> pd.DataFrame | None:
         token, contract_id = _get_projectx_jwt_and_contract(cfg, sym)
         base = cfg.get("projectx_api_base", "https://api.topstepx.com")
         now_utc = pd.Timestamp.now(tz="UTC")
-        start_utc = (now_utc - pd.Timedelta(days=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        start_utc = (now_utc - pd.Timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
         end_utc = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
-        res = _projectx_post(
-            base,
-            "/api/History/retrieveBars",
-            {
-                "contractId": contract_id,
-                "live": False,
-                "startTime": start_utc,
-                "endTime": end_utc,
-                "unit": 2,
-                "unitNumber": 5,
-                "limit": 600,
-                "includePartialBar": True,
-            },
-            token=token,
-        )
-        bars = res.get("bars") or []
+        bars: list = []
+        for is_live_feed in (False, True):
+            try:
+                res = _projectx_post(
+                    base,
+                    "/api/History/retrieveBars",
+                    {
+                        "contractId": contract_id,
+                        "live": is_live_feed,
+                        "startTime": start_utc,
+                        "endTime": end_utc,
+                        "unit": 2,
+                        "unitNumber": 5,
+                        "limit": 900,
+                        "includePartialBar": True,
+                    },
+                    token=token,
+                )
+                bars = res.get("bars") or []
+                if bars:
+                    break
+            except Exception:
+                continue
         if not bars:
             return None
         df_px = pd.DataFrame(bars)
@@ -510,6 +542,9 @@ def _get_symbol_df(ticker: str) -> pd.DataFrame:
         short_sym = "MNQ" if "NQ" in ticker else "MES"
         px_bars = _dl_projectx_live_bars(short_sym)
         if px_bars is not None and len(px_bars) > 0:
+            latest_px_date = px_bars.index[-1].date()
+            if (px_bars.index.date == latest_px_date).sum() >= 6:
+                df = df[df.index.date != latest_px_date]
             df = pd.concat([df, px_bars])
             df = df[~df.index.duplicated(keep="last")].sort_index()
         else:
@@ -1325,9 +1360,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <span class="pill-wait" id="cloudIpGuardBadge">Đang kiểm tra IP...</span>
       </div>
       <div style="font-size:12.5px; color:#cbd5e1; line-height:1.5; background:#090e1a; padding:10px 12px; border-radius:8px; border-left:3px solid #ef4444;">
-        <b>⚠️ Quy định BẮT BUỘC của Topstep (Tránh khóa tài khoản):</b><br>
+        <b>⚠️ Quy định & Cài đặt BẮT BUỘC của TopstepX (Tránh từ chối lệnh & khóa tài khoản):</b><br>
         1. Topstep <b>CẤM bắn lệnh từ Cloud/VPS</b> (Render/AWS) -> Hệ thống đã <b>tự khóa chặn</b> không cho Render Cloud tự gửi lệnh API.<br>
-        2. Nếu muốn chạy Auto-API hoàn toàn, bạn phải bật chế độ này trên <b>máy Mac ở nhà (`http://localhost:8765`)</b> và mua gói <b>ProjectX API Access</b> trên TopstepX (chỉ dùng cho Combine & XFA, không dùng khi lên Live Funded).
+        2. Nếu chạy Auto-API hoàn toàn, bạn phải bật chế độ này trên <b>Chromebook / Mac ở nhà (`http://localhost:8765`)</b> và mua gói <b>ProjectX API Access</b> trên TopstepX (dùng cho Combine & XFA).<br>
+        3. <b style="color:#facc15;">QUAN TRỌNG (Auto OCO Brackets):</b> Vào TopstepX &rarr; <b>Settings &rarr; Risk Settings</b> &rarr; bấm nút <b>"Switch to Auto OCO Brackets"</b> (nếu để mặc định <i>Position Brackets</i> sàn sẽ từ chối lệnh báo <code>errorCode 2</code>!).
       </div>
 
       <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px;">
@@ -1509,10 +1545,14 @@ async function checkProjectXAccounts() {
   const r = await fetch('/api/projectx_accounts', {method:'POST'});
   const d = await r.json();
   if (d.ok && d.accounts && d.accounts.length) {
-    box.innerHTML = d.accounts.map(a =>
-      `<span style="color:#4ade80;">• ID: <b>${a.id}</b> | ${a.name || 'Account'} | Bal: $${Number(a.balance || 0).toLocaleString()}</span>`
-    ).join(' &nbsp;|&nbsp; ');
-    if (d.accounts.length === 1) {
+    box.innerHTML = d.accounts.map(a => {
+      const okTrade = a.canTrade !== false;
+      const st = okTrade ? '🟢 Active' : '🔒 Locked';
+      const col = okTrade ? '#4ade80' : '#f87171';
+      return `<span style="color:${col};">• ID: <b>${a.id}</b> | ${a.name || 'Account'} | Bal: $${Number(a.balance || 0).toLocaleString()} (${st})</span>`;
+    }).join(' &nbsp;|&nbsp; ');
+    const tradable = d.accounts.filter(a => a.canTrade !== false);
+    if (tradable.length === 1) {
       _cfgLoadedOnce = false;
       renderAutoExecPanel(d.config, d.logs, d.is_cloud_env, null, null, _latestTodayNy);
     }
@@ -1899,6 +1939,8 @@ class MentorRequestHandler(BaseHTTPRequestHandler):
 
         if parsed.path == "/api/auto_exec_config":
             cfg = save_auto_exec_config(body)
+            LIVE_CACHE.clear()
+            RAW_DF_CACHE.clear()
             data = json.dumps({"ok": True, "config": cfg, "logs": EXEC_LOG_HISTORY[:10], "is_cloud_env": IS_CLOUD_ENV}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1916,6 +1958,7 @@ class MentorRequestHandler(BaseHTTPRequestHandler):
                         if chat_obj.get("id"):
                             found_id = str(chat_obj["id"])
                             cfg = save_auto_exec_config({"telegram_chat_id": found_id})
+                            LIVE_CACHE.clear()
                             break
                 except Exception:
                     pass
@@ -1961,8 +2004,10 @@ class MentorRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(data)
         elif parsed.path == "/api/projectx_accounts":
             res = fetch_projectx_accounts(load_auto_exec_config())
-            if res.get("ok") and len(res.get("accounts") or []) == 1:
-                save_auto_exec_config({"account_id": str(res["accounts"][0].get("id", ""))})
+            tradable = [a for a in (res.get("accounts") or []) if a.get("canTrade", True)]
+            if res.get("ok") and len(tradable) == 1:
+                save_auto_exec_config({"account_id": str(tradable[0].get("id", ""))})
+                LIVE_CACHE.clear()
             data = json.dumps({
                 **res,
                 "config": load_auto_exec_config(),

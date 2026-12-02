@@ -82,5 +82,8 @@ echo "🌐 Mở Chrome trên Chromebook vào: http://localhost:8765 -> Tab 3"
 echo "=================================================================="
 
 if ! systemctl --user is-active --quiet night-sniper-bot.service 2>/dev/null; then
-    PYTHONPATH="$TARGET_DIR" .venv/bin/python "$TARGET_DIR/live_mentor_bot.py"
+    echo "⚙️  Khởi chạy ngầm dự phòng qua setsid (đóng Terminal vẫn chạy)..."
+    pkill -f "live_mentor_bot.py" 2>/dev/null || true
+    PYTHONPATH="$TARGET_DIR" setsid "$TARGET_DIR/.venv/bin/python" "$TARGET_DIR/live_mentor_bot.py" </dev/null >/tmp/night_sniper_bot.log 2>&1 &
+    sleep 2
 fi

@@ -326,6 +326,26 @@ class TestProductionSafety(_IsolatedStateMixin, unittest.TestCase):
             self.assertEqual(m_post.call_args_list[0].args[2]["live"], False)
             self.assertEqual(m_post.call_args_list[1].args[2]["live"], True)
 
+    def test_self_update_defers_active_trade_and_restarts_safely(self) -> None:
+        orig_cache = dict(bot.LIVE_CACHE)
+        try:
+            bot.LIVE_CACHE["V34_SAFE_MNQ_MES"] = {"journal": [{"is_latest_session": True, "order": {"state": "OPEN"}}]}
+            res_def = bot._maybe_self_update_from_github(force=False)
+            self.assertEqual(res_def["status"], "DEFERRED_ACTIVE_TRADE")
+
+            bot.LIVE_CACHE["V34_SAFE_MNQ_MES"] = {"journal": [{"is_latest_session": True, "order": {"state": "CLOSED_TP"}}]}
+            with mock.patch.object(bot.subprocess, "run") as m_run, \
+                 mock.patch.object(bot.subprocess, "check_output", side_effect=[b"aaaa111\n", b"bbbb222\n", b"bbbb222\n", b"bbbb222 fix\n"]), \
+                 mock.patch.object(bot, "_schedule_process_restart") as m_restart:
+                res_upd = bot._maybe_self_update_from_github(force=False)
+                self.assertEqual(res_upd["status"], "UPDATED_RESTARTING")
+                self.assertEqual(res_upd["sha"], "bbbb222")
+                self.assertTrue(any("py_compile" in str(c) for c in m_run.call_args_list))
+                m_restart.assert_called_once()
+        finally:
+            bot.LIVE_CACHE.clear()
+            bot.LIVE_CACHE.update(orig_cache)
+
     def test_real_live_journal_topstep_50k_audit(self) -> None:
         """Audit actual current live journal output against every Topstep 50K compliance rule."""
         snap = bot.fetch_dual_live_and_journal(method_key="V34_SAFE", pair_mode="MNQ_MES")

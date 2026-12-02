@@ -58,10 +58,11 @@ After=network-online.target
 Type=simple
 WorkingDirectory=$TARGET_DIR
 Environment="PYTHONPATH=$TARGET_DIR"
-ExecStartPre=-/usr/bin/git pull origin main
+Environment="AUTO_SELF_UPDATE=1"
+ExecStartPre=-/usr/bin/git pull --ff-only origin main
 ExecStart=$TARGET_DIR/.venv/bin/python $TARGET_DIR/live_mentor_bot.py
 Restart=always
-RestartSec=10
+RestartSec=5
 
 [Install]
 WantedBy=default.target

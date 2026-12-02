@@ -11,10 +11,13 @@ from __future__ import annotations
 import json
 import math
 import os
+import subprocess
+import sys
 import threading
 import time
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import numpy as np
@@ -25,6 +28,8 @@ from src.data_loader import DATA_DIR
 from src.ict_detectors import compute_indicators, detect_fvg_at
 
 PORT = int(os.environ.get("PORT", "8765"))
+REPO_ROOT = Path(__file__).resolve().parent
+AUTO_SELF_UPDATE = os.environ.get("AUTO_SELF_UPDATE", "").strip() == "1"
 IS_CLOUD_ENV = (
     os.environ.get("RENDER", "").strip().lower() == "true"
     or bool(os.environ.get("RENDER_SERVICE_ID") or os.environ.get("RENDER_INSTANCE_ID"))
@@ -1343,6 +1348,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <button class="tab-btn" style="background:#7c3aed; color:#fff; border-color:#a855f7;" onclick="detectTelegramChat()">🔍 Tự Dò Chat ID</button>
         <button class="tab-btn" style="background:#0284c7; color:#fff; border-color:#38bdf8;" onclick="testFireOrder()">🚀 Bắn Thử Lệnh Nháp Qua Telegram</button>
         <button class="tab-btn" id="btnPauseTonight" style="background:#b45309; color:#fff; border-color:#f59e0b;" onclick="togglePauseTonight()">⏸️ Tạm Nghỉ Đêm Nay (Né Tin Bão)</button>
+        <button class="tab-btn" style="background:#334155; color:#fff; border-color:#64748b;" onclick="triggerSelfUpdate()">🔄 Kéo Code Mới Từ GitHub</button>
         <span id="pauseStatusBadge" class="pill-ok">🟢 Sẵn sàng bắn kèo</span>
         <span id="cfgSaveMsg" style="font-size:12.5px; color:#4ade80; align-self:center; font-weight:700;"></span>
       </div>
@@ -1558,6 +1564,19 @@ async function checkProjectXAccounts() {
     }
   } else {
     box.innerHTML = `<span style="color:#f87171;">⚠️ ${d.error || 'Không lấy được tài khoản'}</span>`;
+  }
+}
+
+async function triggerSelfUpdate() {
+  document.getElementById('cfgSaveMsg').textContent = '🔄 Đang kiểm tra bản cập nhật trên GitHub...';
+  const r = await fetch('/api/self_update', {method:'POST'});
+  const d = await r.json();
+  if (d.status === 'UPDATED_RESTARTING') {
+    document.getElementById('cfgSaveMsg').textContent = `✅ Đã kéo bản ${d.sha} (${d.commit || ''})! Trạm tự khởi động lại sau 5s...`;
+  } else if (d.status === 'UP_TO_DATE') {
+    document.getElementById('cfgSaveMsg').textContent = `✅ Đang chạy bản mới nhất (${d.sha})!`;
+  } else {
+    document.getElementById('cfgSaveMsg').textContent = `ℹ️ Trạng thái cập nhật: ${d.status} ${d.error || ''}`;
   }
 }
 
@@ -2018,14 +2037,68 @@ class MentorRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
             self.wfile.write(data)
+        elif parsed.path == "/api/self_update":
+            upd_res = _maybe_self_update_from_github(force=True)
+            data = json.dumps(upd_res).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(data)
         else:
             self.send_response(404)
             self.end_headers()
 
 
+def _has_active_live_trade() -> bool:
+    snap = LIVE_CACHE.get("V34_SAFE_MNQ_MES")
+    if not snap:
+        return True  # Wait until first live scan finishes before auto-restarting
+    for jt in snap.get("journal") or []:
+        if jt.get("is_latest_session") and (jt.get("order") or {}).get("state") in ("PENDING", "OPEN"):
+            return True
+    return False
+
+
+def _schedule_process_restart(delay_sec: float = 1.5) -> None:
+    threading.Timer(delay_sec, os._exit, args=(0,)).start()
+
+
+def _maybe_self_update_from_github(force: bool = False) -> dict:
+    """Safely fast-forward pull new GitHub commits, py_compile verify, notify Telegram, and restart systemd service."""
+    if IS_CLOUD_ENV:
+        return {"ok": False, "status": "SKIPPED_CLOUD"}
+    if not (REPO_ROOT / ".git").exists():
+        return {"ok": False, "status": "NO_GIT_REPO"}
+    if not force and _has_active_live_trade():
+        return {"ok": False, "status": "DEFERRED_ACTIVE_TRADE"}
+    try:
+        subprocess.run(["git", "fetch", "origin", "main", "--quiet"], cwd=str(REPO_ROOT), check=True, timeout=20)
+        local_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), timeout=10).decode("utf-8").strip()
+        remote_sha = subprocess.check_output(["git", "rev-parse", "origin/main"], cwd=str(REPO_ROOT), timeout=10).decode("utf-8").strip()
+        if local_sha == remote_sha:
+            return {"ok": True, "status": "UP_TO_DATE", "sha": local_sha[:7]}
+
+        subprocess.run(["git", "pull", "--ff-only", "origin", "main"], cwd=str(REPO_ROOT), check=True, timeout=30)
+        subprocess.run([sys.executable, "-m", "py_compile", str(REPO_ROOT / "live_mentor_bot.py")], check=True, timeout=15)
+        new_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=str(REPO_ROOT), timeout=10).decode("utf-8").strip()
+        commit_msg = subprocess.check_output(["git", "log", "-1", "--oneline"], cwd=str(REPO_ROOT), timeout=10).decode("utf-8").strip()
+        cfg = load_auto_exec_config()
+        _send_telegram_text(
+            cfg,
+            f"🔄 *[CHROMEBOOK AUTO-UPDATE]*\n"
+            f"• Đã kéo bản mới `{new_sha[:7]}` (`{commit_msg[:90]}`)\n"
+            f"• Kiểm tra `py_compile` OK -> Khởi động lại trạm trong 5 giây!",
+        )
+        _schedule_process_restart(1.5)
+        return {"ok": True, "status": "UPDATED_RESTARTING", "sha": new_sha[:7], "commit": commit_msg}
+    except Exception as e:
+        return {"ok": False, "status": "UPDATE_ERROR", "error": str(e)[:140]}
+
+
 def _precision_clock_worker() -> None:
     """Wall-clock second-synchronized scanner: fires at :01.5 after every 5m bar close & handles heartbeat + EOD sweep."""
     cloud_url = os.environ.get("RENDER_EXTERNAL_URL") or "https://topstep-night-sniper-v34.onrender.com"
+    last_update_check_ts = 0.0
     while True:
         now_ny = pd.Timestamp.now(tz="America/New_York")
         hm = now_ny.hour * 100 + now_ny.minute
@@ -2074,6 +2147,9 @@ def _precision_clock_worker() -> None:
                     headers={"User-Agent": "Mozilla/5.0 (compatible; TopstepNightSniperCloud/3.4)"},
                 )
                 urllib.request.urlopen(req, timeout=10).read()
+                if AUTO_SELF_UPDATE and (time.time() - last_update_check_ts) >= 120.0:
+                    last_update_check_ts = time.time()
+                    _maybe_self_update_from_github(force=False)
         except Exception:
             pass
 

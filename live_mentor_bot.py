@@ -25,9 +25,13 @@ from src.data_loader import DATA_DIR
 from src.ict_detectors import compute_indicators, detect_fvg_at
 
 PORT = int(os.environ.get("PORT", "8765"))
-IS_CLOUD_ENV = bool(os.environ.get("RENDER") or os.environ.get("RENDER_EXTERNAL_URL"))
+IS_CLOUD_ENV = (
+    os.environ.get("RENDER", "").strip().lower() == "true"
+    or bool(os.environ.get("RENDER_SERVICE_ID") or os.environ.get("RENDER_INSTANCE_ID"))
+)
 LEDGER_PATH = DATA_DIR / "live_forward_test_log.json"
 EXEC_CONFIG_PATH = DATA_DIR / "topstepx_auto_exec_config.json"
+DISPATCHED_PATH = DATA_DIR / "dispatched_events.json"
 
 LIVE_CACHE: dict = {}
 LIVE_CACHE_TS: dict = {}
@@ -35,9 +39,31 @@ RAW_DF_CACHE: dict = {}
 RAW_DF_TS: dict = {}
 HIST_DF_CACHE: dict = {}
 HIST_DF_TS: dict = {}
-DISPATCHED_EVENTS: set[str] = set()
 EXEC_LOG_HISTORY: list[dict] = []
-PROJECTX_SESSION_CACHE: dict = {"token": "", "ts": 0.0, "contracts": {}, "active_orders": {}}
+PROJECTX_SESSION_CACHE: dict = {"token": "", "ts": 0.0, "contracts": {}, "contracts_ts": 0.0, "active_orders": {}}
+
+
+def _load_dispatched_events() -> set[str]:
+    if DISPATCHED_PATH.exists():
+        try:
+            items = json.loads(DISPATCHED_PATH.read_text(encoding="utf-8"))
+            if isinstance(items, list):
+                return set(str(x) for x in items[-300:])
+        except Exception:
+            pass
+    return set()
+
+
+def _save_dispatched_events(events: set[str]) -> None:
+    try:
+        DISPATCHED_PATH.parent.mkdir(parents=True, exist_ok=True)
+        trimmed = sorted(events)[-300:]
+        DISPATCHED_PATH.write_text(json.dumps(trimmed, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+DISPATCHED_EVENTS: set[str] = _load_dispatched_events()
 
 
 def _round_tick(price: float, tick: float = 0.25) -> float:
@@ -46,7 +72,7 @@ def _round_tick(price: float, tick: float = 0.25) -> float:
 
 
 def load_auto_exec_config() -> dict:
-    """Load TopstepX execution config (Telegram + Local Mac ProjectX Gateway API + Cloud IP protection)."""
+    """Load TopstepX execution config (Telegram + Local Mac/Chromebook ProjectX Gateway API + Cloud IP protection)."""
     default_cfg = {
         "mode": os.environ.get("TOPSTEPX_MODE", "TELEGRAM_MANUAL"),  # TELEGRAM_MANUAL | LOCAL_PROJECTX_API
         "projectx_api_base": os.environ.get("TOPSTEPX_API_URL", "https://api.topstepx.com"),
@@ -55,12 +81,13 @@ def load_auto_exec_config() -> dict:
         "account_id": os.environ.get("TOPSTEPX_ACCOUNT_ID", ""),
         "telegram_bot_token": os.environ.get("TELEGRAM_BOT_TOKEN", ""),
         "telegram_chat_id": os.environ.get("TELEGRAM_CHAT_ID", ""),
+        "paused_date": "",
     }
     if EXEC_CONFIG_PATH.exists():
         try:
             saved = json.loads(EXEC_CONFIG_PATH.read_text(encoding="utf-8"))
             for k, v in saved.items():
-                if v not in (None, ""):
+                if v is not None and (v != "" or k == "paused_date"):
                     default_cfg[k] = v
         except Exception:
             pass
@@ -69,7 +96,7 @@ def load_auto_exec_config() -> dict:
 
 def save_auto_exec_config(new_cfg: dict) -> dict:
     cfg = load_auto_exec_config()
-    for k in ("mode", "projectx_api_base", "projectx_user", "projectx_api_key", "account_id", "telegram_bot_token", "telegram_chat_id"):
+    for k in ("mode", "projectx_api_base", "projectx_user", "projectx_api_key", "account_id", "telegram_bot_token", "telegram_chat_id", "paused_date"):
         if k in new_cfg:
             cfg[k] = new_cfg[k]
     try:
@@ -89,38 +116,143 @@ def _projectx_post(base_url: str, path: str, body: dict, token: str = "") -> dic
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _px_check_ok(res: dict, context: str) -> dict:
+    """Validate ProjectX API logical response (`success` & `errorCode == 0`)."""
+    if res.get("success") is False or int(res.get("errorCode", 0) or 0) != 0:
+        raise RuntimeError(f"{context} rejected (code={res.get('errorCode')}): {res.get('errorMessage') or res}")
+    return res
+
+
 def _get_projectx_jwt_and_contract(cfg: dict, sym: str) -> tuple[str, str]:
-    """Authenticate via POST /api/Auth/loginKey (24h JWT) & resolve front-month contractId via /api/Contract/search."""
+    """Authenticate via POST /api/Auth/loginKey (JWT) & resolve active front-month contractId via /api/Contract/search."""
     base = cfg.get("projectx_api_base", "https://api.topstepx.com")
     now = time.time()
     token = PROJECTX_SESSION_CACHE.get("token", "")
     if not token or (now - PROJECTX_SESSION_CACHE.get("ts", 0.0)) > 18 * 3600:
-        auth_res = _projectx_post(base, "/api/Auth/loginKey", {"userName": cfg["projectx_user"], "apiKey": cfg["projectx_api_key"]})
-        if not auth_res.get("success") or not auth_res.get("token"):
-            raise RuntimeError(f"Auth failed: {auth_res}")
+        auth_res = _px_check_ok(
+            _projectx_post(base, "/api/Auth/loginKey", {"userName": cfg["projectx_user"], "apiKey": cfg["projectx_api_key"]}),
+            "Auth/loginKey",
+        )
+        if not auth_res.get("token"):
+            raise RuntimeError(f"Auth missing token: {auth_res}")
         token = auth_res["token"]
         PROJECTX_SESSION_CACHE["token"] = token
         PROJECTX_SESSION_CACHE["ts"] = now
 
+    if (now - PROJECTX_SESSION_CACHE.get("contracts_ts", 0.0)) > 12 * 3600:
+        PROJECTX_SESSION_CACHE["contracts"] = {}
+        PROJECTX_SESSION_CACHE["contracts_ts"] = now
+
     contracts = PROJECTX_SESSION_CACHE["contracts"]
     if sym not in contracts:
         c_res = _projectx_post(base, "/api/Contract/search", {"searchText": sym, "live": False}, token=token)
-        found = [c for c in (c_res.get("contracts") or []) if sym in str(c.get("name", "")).upper() or sym in str(c.get("id", "")).upper()]
-        if not found:
-            raise RuntimeError(f"Contract not found for {sym}")
-        contracts[sym] = str(found[0]["id"])
+        all_c = c_res.get("contracts") or []
+        # Strictly prefer active front-month CME Micro contracts (activeContract=True & matching symbol)
+        active_c = [
+            c for c in all_c
+            if c.get("activeContract") is True
+            and (f"F.US.{sym}" in str(c.get("symbolId", "")).upper() or str(c.get("name", "")).upper().startswith(sym) or sym in str(c.get("id", "")).upper())
+        ]
+        pool = active_c or [c for c in all_c if sym in str(c.get("name", "")).upper() or sym in str(c.get("id", "")).upper()]
+        if not pool:
+            raise RuntimeError(f"Active front-month contract not found for {sym}")
+        contracts[sym] = str(pool[0]["id"])
     return token, contracts[sym]
 
 
+def fetch_projectx_accounts(cfg: dict | None = None) -> dict:
+    """Query TopstepX active trading accounts via POST /api/Account/search (blocked on Cloud IP)."""
+    if IS_CLOUD_ENV:
+        return {"ok": False, "error": "BLOCKED_ON_CLOUD_IP: Vui lòng bấm kiểm tra trên máy Mac/Chromebook ở nhà!", "accounts": []}
+    cfg = cfg or load_auto_exec_config()
+    if not (cfg.get("projectx_user") and cfg.get("projectx_api_key")):
+        return {"ok": False, "error": "Thiếu TopstepX Username hoặc API Key!", "accounts": []}
+    try:
+        base = cfg.get("projectx_api_base", "https://api.topstepx.com")
+        auth_res = _px_check_ok(
+            _projectx_post(base, "/api/Auth/loginKey", {"userName": cfg["projectx_user"], "apiKey": cfg["projectx_api_key"]}),
+            "Auth/loginKey",
+        )
+        token = auth_res["token"]
+        PROJECTX_SESSION_CACHE["token"] = token
+        PROJECTX_SESSION_CACHE["ts"] = time.time()
+        acc_res = _px_check_ok(_projectx_post(base, "/api/Account/search", {"onlyActiveAccounts": True}, token=token), "Account/search")
+        accounts = acc_res.get("accounts") or []
+        return {"ok": True, "accounts": accounts}
+    except Exception as e:
+        return {"ok": False, "error": str(e), "accounts": []}
+
+
+def _send_telegram_text(cfg: dict, msg_text: str) -> str:
+    if not (cfg.get("telegram_bot_token") and cfg.get("telegram_chat_id")):
+        return "SKIPPED"
+    try:
+        tg_url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/sendMessage"
+        tg_data = json.dumps({"chat_id": cfg["telegram_chat_id"], "text": msg_text, "parse_mode": "Markdown"}).encode("utf-8")
+        req = urllib.request.Request(tg_url, data=tg_data, headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            return f"HTTP_{resp.status}"
+    except Exception as e:
+        return f"ERR: {str(e)[:80]}"
+
+
+def run_exchange_eod_sweep(date_ny_str: str) -> str:
+    """Guaranteed 15:45 NY exchange-level sweep: cancel any working orders & close any open MNQ/MES positions."""
+    if IS_CLOUD_ENV:
+        return "SKIPPED_CLOUD_IP"
+    sweep_key = f"EOD_SWEEP_{date_ny_str}"
+    if sweep_key in DISPATCHED_EVENTS:
+        return "ALREADY_SWEPT"
+    cfg = load_auto_exec_config()
+    if cfg.get("mode") != "LOCAL_PROJECTX_API" or not (cfg.get("projectx_api_key") and cfg.get("projectx_user") and cfg.get("account_id")):
+        return "SKIPPED_NOT_API_MODE"
+    DISPATCHED_EVENTS.add(sweep_key)
+    _save_dispatched_events(DISPATCHED_EVENTS)
+    try:
+        token, _ = _get_projectx_jwt_and_contract(cfg, "MNQ")
+        base = cfg.get("projectx_api_base", "https://api.topstepx.com")
+        acct_id = int(cfg["account_id"])
+        cancelled, closed = [], []
+        open_res = _px_check_ok(_projectx_post(base, "/api/Order/searchOpen", {"accountId": acct_id}, token=token), "Order/searchOpen")
+        for wo in (open_res.get("orders") or []):
+            _px_check_ok(_projectx_post(base, "/api/Order/cancel", {"accountId": acct_id, "orderId": wo["id"]}, token=token), "Order/cancel")
+            cancelled.append(str(wo["id"]))
+        pos_res = _px_check_ok(_projectx_post(base, "/api/Position/searchOpen", {"accountId": acct_id}, token=token), "Position/searchOpen")
+        for wp in (pos_res.get("positions") or []):
+            cid = str(wp.get("contractId"))
+            _px_check_ok(_projectx_post(base, "/api/Position/closeContract", {"accountId": acct_id, "contractId": cid}, token=token), "Position/closeContract")
+            closed.append(cid)
+        if cancelled or closed:
+            _send_telegram_text(cfg, f"🧹 *[EOD SWEEP 03:45 VN]* Đã tự động dọn sạch sàn TopstepX trước giờ nghỉ: Hủy `{len(cancelled)}` lệnh chờ, đóng `{len(closed)}` vị thế.")
+        return f"SWEPT_C{len(cancelled)}_P{len(closed)}"
+    except Exception as e:
+        _send_telegram_text(cfg, f"⚠️ *[CẢNH BÁO EOD SWEEP 03:45 VN]* Lỗi khi quét đóng cuối phiên: `{str(e)[:120]}` — Vui lòng kiểm tra TopstepX!")
+        return f"ERR: {str(e)[:80]}"
+
+
 def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, date_str: str, is_test: bool = False) -> dict:
-    """Send instant Telegram signal + (ONLY from personal local Mac IP) optionally execute via official ProjectX Gateway API."""
+    """Send ProjectX order (from local home IP only, with exchange duplicate lock & response validation) + Telegram report."""
     cfg = load_auto_exec_config()
     key_sl = order_dict.get("orig_sl", order_dict.get("sl")) if action_type == "PLACE_LIMIT" else order_dict.get("sl")
     event_key = f"{date_str}_{sym}_{action_type}_{order_dict.get('entry')}_{key_sl}"
     if not is_test and event_key in DISPATCHED_EVENTS:
         return {"status": "ALREADY_DISPATCHED", "event_key": event_key}
+
+    # If user paused trading for tonight (e.g. FOMC/CPI news night), block new PLACE_LIMIT cleanly
+    today_ny_str = pd.Timestamp.now(tz="America/New_York").strftime("%Y-%m-%d")
+    is_paused_tonight = (not is_test) and (cfg.get("paused_date") == today_ny_str)
+    if action_type == "PLACE_LIMIT" and is_paused_tonight:
+        pause_key = f"{event_key}_PAUSED"
+        if pause_key not in DISPATCHED_EVENTS:
+            DISPATCHED_EVENTS.add(pause_key)
+            _save_dispatched_events(DISPATCHED_EVENTS)
+            tg_res = _send_telegram_text(cfg, f"⏸️ *[ĐANG TẠM NGHỈ ĐÊM NAY]* Bỏ qua kèo `{sym} {order_dict.get('dir')}` vì bạn đang bật khóa né tin bão.")
+            return {"status": "PAUSED_TONIGHT", "event_key": event_key, "telegram": tg_res}
+        return {"status": "PAUSED_TONIGHT", "event_key": event_key}
+
     if not is_test:
         DISPATCHED_EVENTS.add(event_key)
+        _save_dispatched_events(DISPATCHED_EVENTS)
 
     entry_p = _round_tick(float(order_dict.get("entry", 0.0)))
     sl_p = _round_tick(float(order_dict.get("sl", 0.0)))
@@ -150,13 +282,16 @@ def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, dat
     }
 
     results = {"event_key": event_key, "mode": cfg["mode"], "projectx_api": "SKIPPED_MANUAL_MODE", "telegram": "SKIPPED"}
+    px_tg_line = "ℹ️ Chế độ: Báo Telegram -> Bạn tự nhập 5s trên TopstepX"
 
     # Official ProjectX Gateway API execution — STRICTLY BLOCKED ON CLOUD/VPS IP to obey Topstep's Personal Device rule
     if cfg.get("mode") == "LOCAL_PROJECTX_API":
         if IS_CLOUD_ENV:
-            results["projectx_api"] = "BLOCKED_ON_CLOUD_IP (Luật Topstep cấm bắn lệnh từ Cloud/VPS — hãy bật trên máy Mac!)"
+            results["projectx_api"] = "BLOCKED_ON_CLOUD_IP"
+            px_tg_line = "🔒 Cloud Render: Đã khóa bắn API (chỉ trạm Chromebook/Mac ở nhà mới được phép bắn lệnh)"
         elif is_test:
-            results["projectx_api"] = "TEST_DRY_RUN_VALIDATED (Chuẩn ProjectX 0.25 tick + Auto SL/TP + Auto BE + Auto Cancel/EOD)"
+            results["projectx_api"] = "TEST_DRY_RUN_VALIDATED"
+            px_tg_line = "✅ Test kết nối thành công (Sẵn sàng Auto-API tại nhà)"
         elif cfg.get("projectx_api_key") and cfg.get("projectx_user") and cfg.get("account_id"):
             try:
                 token, contract_id = _get_projectx_jwt_and_contract(cfg, sym)
@@ -164,54 +299,67 @@ def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, dat
                 acct_id = int(cfg["account_id"])
                 day_sym_key = f"{date_str}_{sym}"
                 if action_type == "PLACE_LIMIT":
-                    order_body = {
-                        "accountId": acct_id,
-                        "contractId": contract_id,
-                        "type": 1,  # Limit
-                        "side": 0 if payload["direction"] == "LONG" else 1,
-                        "size": payload["micros"],
-                        "limitPrice": entry_p,
-                        "stopLossBracket": {"ticks": sl_ticks, "type": 4},
-                        "takeProfitBracket": {"ticks": tp_ticks, "type": 1},
-                        "customTag": event_key[:40],
-                    }
-                    res_px = _projectx_post(base, "/api/Order/place", order_body, token=token)
-                    oid = res_px.get("orderId")
-                    if oid:
-                        PROJECTX_SESSION_CACHE["active_orders"][day_sym_key] = oid
-                    results["projectx_api"] = f"OK_ORDER_{oid or res_px.get('errorCode')}"
+                    # Exchange-Level Safety Lock: inspect live working orders & open positions BEFORE placing!
+                    open_o = _px_check_ok(_projectx_post(base, "/api/Order/searchOpen", {"accountId": acct_id}, token=token), "Order/searchOpen")
+                    open_p = _px_check_ok(_projectx_post(base, "/api/Position/searchOpen", {"accountId": acct_id}, token=token), "Position/searchOpen")
+                    if (open_o.get("orders") or []) or (open_p.get("positions") or []):
+                        results["projectx_api"] = "BLOCKED_EXISTING_EXCHANGE_ORDER_OR_POS"
+                        px_tg_line = "🛡️ Đã chặn đặt trùng: Tài khoản TopstepX đang có lệnh/vị thế mở!"
+                    else:
+                        order_body = {
+                            "accountId": acct_id,
+                            "contractId": contract_id,
+                            "type": 1,  # Limit
+                            "side": 0 if payload["direction"] == "LONG" else 1,
+                            "size": payload["micros"],
+                            "limitPrice": entry_p,
+                            "stopLossBracket": {"ticks": sl_ticks, "type": 4},
+                            "takeProfitBracket": {"ticks": tp_ticks, "type": 1},
+                            "customTag": event_key[:40],
+                        }
+                        res_px = _px_check_ok(_projectx_post(base, "/api/Order/place", order_body, token=token), "Order/place")
+                        oid = res_px.get("orderId")
+                        if oid:
+                            PROJECTX_SESSION_CACHE["active_orders"][day_sym_key] = oid
+                        results["projectx_api"] = f"OK_ORDER_{oid}"
+                        px_tg_line = f"✅ ĐÃ ĐẶT LÊN SÀN TOPSTEPX (`Order #{oid}`)"
                 elif action_type == "MOVE_SL_BREAKEVEN":
-                    open_res = _projectx_post(base, "/api/Order/searchOpen", {"accountId": acct_id}, token=token)
+                    open_res = _px_check_ok(_projectx_post(base, "/api/Order/searchOpen", {"accountId": acct_id}, token=token), "Order/searchOpen")
                     moved_ids = []
                     for wo in (open_res.get("orders") or []):
                         if str(wo.get("contractId")) == contract_id and int(wo.get("type", 0)) in (4, 5):
-                            _projectx_post(base, "/api/Order/modify", {"accountId": acct_id, "orderId": wo["id"], "stopPrice": sl_p}, token=token)
+                            _px_check_ok(_projectx_post(base, "/api/Order/modify", {"accountId": acct_id, "orderId": wo["id"], "stopPrice": sl_p}, token=token), "Order/modify")
                             moved_ids.append(str(wo["id"]))
                     results["projectx_api"] = f"MOVED_BE_{','.join(moved_ids) if moved_ids else 'NO_OPEN_SL'}"
+                    px_tg_line = f"🛡️ ĐÃ DỜI SL VỀ HÒA VỐN TRÊN SÀN (`{results['projectx_api']}`)"
                 elif action_type == "ORDER_EXPIRED":
                     cancelled = []
-                    open_res = _projectx_post(base, "/api/Order/searchOpen", {"accountId": acct_id}, token=token)
+                    open_res = _px_check_ok(_projectx_post(base, "/api/Order/searchOpen", {"accountId": acct_id}, token=token), "Order/searchOpen")
                     for wo in (open_res.get("orders") or []):
                         if str(wo.get("contractId")) == contract_id:
-                            _projectx_post(base, "/api/Order/cancel", {"accountId": acct_id, "orderId": wo["id"]}, token=token)
+                            _px_check_ok(_projectx_post(base, "/api/Order/cancel", {"accountId": acct_id, "orderId": wo["id"]}, token=token), "Order/cancel")
                             cancelled.append(str(wo["id"]))
                     results["projectx_api"] = f"CANCELLED_{','.join(cancelled) if cancelled else 'NONE'}"
+                    px_tg_line = f"⌛ ĐÃ HỦY LỆNH CHỜ HẾT HẠN TRÊN SÀN (`{results['projectx_api']}`)"
                 elif action_type in ("ORDER_CLOSED_TP", "ORDER_CLOSED_SL", "ORDER_BREAKEVEN"):
-                    open_res = _projectx_post(base, "/api/Order/searchOpen", {"accountId": acct_id}, token=token)
+                    open_res = _px_check_ok(_projectx_post(base, "/api/Order/searchOpen", {"accountId": acct_id}, token=token), "Order/searchOpen")
                     for wo in (open_res.get("orders") or []):
                         if str(wo.get("contractId")) == contract_id:
-                            _projectx_post(base, "/api/Order/cancel", {"accountId": acct_id, "orderId": wo["id"]}, token=token)
-                    pos_res = _projectx_post(base, "/api/Position/searchOpen", {"accountId": acct_id}, token=token)
+                            _px_check_ok(_projectx_post(base, "/api/Order/cancel", {"accountId": acct_id, "orderId": wo["id"]}, token=token), "Order/cancel")
+                    pos_res = _px_check_ok(_projectx_post(base, "/api/Position/searchOpen", {"accountId": acct_id}, token=token), "Position/searchOpen")
                     for wp in (pos_res.get("positions") or []):
                         if str(wp.get("contractId")) == contract_id:
-                            _projectx_post(base, "/api/Position/closeContract", {"accountId": acct_id, "contractId": contract_id}, token=token)
+                            _px_check_ok(_projectx_post(base, "/api/Position/closeContract", {"accountId": acct_id, "contractId": contract_id}, token=token), "Position/closeContract")
                     results["projectx_api"] = f"CLEANED_{action_type}"
+                    px_tg_line = f"🏁 ĐÃ DỌN SẠCH LỆNH TRÊN SÀN (`{action_type}`)"
                 else:
                     results["projectx_api"] = f"LOGGED_{action_type}"
             except Exception as e:
-                results["projectx_api"] = f"ERR: {str(e)[:90]}"
+                results["projectx_api"] = f"ERR: {str(e)[:120]}"
+                px_tg_line = f"❌ *CẢNH BÁO LỖI BẮN LỆNH TOPSTEPX:* `{str(e)[:120]}`"
         else:
             results["projectx_api"] = "MISSING_CREDENTIALS"
+            px_tg_line = "❌ *THIẾU THÔNG TIN API:* Chưa điền đủ Account ID / Username / API Key!"
 
     # Auto-detect Telegram chat_id if bot token is saved and user already pressed Start on @topsteptrade_bot
     if cfg.get("telegram_bot_token") and not cfg.get("telegram_chat_id"):
@@ -226,26 +374,21 @@ def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, dat
         except Exception:
             pass
 
-    # Instant Telegram Push Notification (safe on both Cloud 24/7 & Local Mac)
+    # Instant Telegram Push Notification (always includes real ProjectX exchange result!)
     if cfg.get("telegram_bot_token") and cfg.get("telegram_chat_id"):
-        try:
-            dir_vi = "MUA (BUY LIMIT)" if payload["direction"] == "LONG" else "BÁN (SELL LIMIT)"
-            msg = (
-                f"🎯 *TOPSTEP 50K NIGHT SNIPER v3.4*\n"
-                f"• Trạng thái: *{action_type}*\n"
-                f"• Mã: *{sym}* | Lệnh: *{dir_vi} {payload['micros']} Micro*\n"
-                f"• Giá vào Limit: `{entry_p:.2f}`\n"
-                f"• Cắt lỗ khóa cứng: `{sl_p:.2f}` (`-${payload['max_risk_usd']:.0f}` | `{sl_ticks}` ticks)\n"
-                f"• Mốc kéo Hòa vốn (+1.3R): `{be_p:.2f}`\n"
-                f"• Chốt lời (+2.0R): `{tp_p:.2f}` (`+${payload['expected_tp_usd']:.0f}` | `{tp_ticks}` ticks)"
-            )
-            tg_url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/sendMessage"
-            tg_data = json.dumps({"chat_id": cfg["telegram_chat_id"], "text": msg, "parse_mode": "Markdown"}).encode("utf-8")
-            req = urllib.request.Request(tg_url, data=tg_data, headers={"Content-Type": "application/json"}, method="POST")
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                results["telegram"] = f"HTTP_{resp.status}"
-        except Exception as e:
-            results["telegram"] = f"ERR: {str(e)[:80]}"
+        node_tag = "☁️ CLOUD" if IS_CLOUD_ENV else "🏠 TRẠM NHÀ"
+        dir_vi = "MUA (BUY LIMIT)" if payload["direction"] == "LONG" else "BÁN (SELL LIMIT)"
+        msg = (
+            f"🎯 *[{node_tag}] TOPSTEP 50K NIGHT SNIPER v3.4*\n"
+            f"• Trạng thái: *{action_type}*\n"
+            f"• Mã: *{sym}* | Lệnh: *{dir_vi} {payload['micros']} Micro*\n"
+            f"• Giá vào Limit: `{entry_p:.2f}`\n"
+            f"• Cắt lỗ khóa cứng: `{sl_p:.2f}` (`-${payload['max_risk_usd']:.0f}` | `{sl_ticks}` ticks)\n"
+            f"• Mốc kéo Hòa vốn (+1.3R): `{be_p:.2f}`\n"
+            f"• Chốt lời (+2.0R): `{tp_p:.2f}` (`+${payload['expected_tp_usd']:.0f}` | `{tp_ticks}` ticks)\n"
+            f"• Sàn TopstepX: {px_tg_line}"
+        )
+        results["telegram"] = _send_telegram_text(cfg, msg)
 
     log_entry = {
         "time_vn": time.strftime("%H:%M:%S", time.localtime()),
@@ -451,13 +594,18 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
         if active_order is not None:
             st = active_order["state"]
             if st == "PENDING":
-                if i > active_order["expiry"]:
+                if i > active_order["expiry"] or (not is_247 and hm >= 1545):
                     active_order["state"] = "EXPIRED"
+                    exp_reason = (
+                        f"Tới 15:45 NY (trước giờ đóng cửa sàn CME) mà lệnh chờ chưa khớp tại {active_order['entry']:,.2f} -> Bot tự hủy lệnh chờ EOD."
+                        if (not is_247 and hm >= 1545)
+                        else f"Quá 50 phút (10 cây nến) giá không quay lại mép hộp {active_order['entry']:,.2f} -> Bot tự hủy lệnh chờ để không mua/bán đuổi."
+                    )
                     timeline_events.append({
                         "time_vn": t_vn_bar,
                         "tag": "HỦY LỆNH CHỜ",
                         "color": "#94a3b8",
-                        "text": f"Quá 50 phút (10 cây nến) giá không quay lại mép hộp {active_order['entry']:,.2f} -> Bot tự hủy lệnh chờ để không mua/bán đuổi.",
+                        "text": exp_reason,
                     })
                 elif (active_order["dir"] == "LONG" and l <= active_order["entry"]) or (active_order["dir"] == "SHORT" and h >= active_order["entry"]):
                     active_order["state"] = "OPEN"
@@ -793,6 +941,7 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
 
     results_by_sym = {}
     candidates_by_day: dict[str, list[dict]] = {}
+    expired_today: list[tuple[str, dict, str]] = []
 
     for ticker, pt_val, short_sym, sym_label in all_markets:
         df_all = _get_symbol_df(ticker)
@@ -829,33 +978,42 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
                         "text": f"Kết thúc phiên giao dịch tại {last_c:,.2f}, bot tự động tất toán lệnh trước giờ nghỉ ({pnl_eod:+.0f} USD).",
                     })
             results_by_sym[short_sym] = scanned
-            if scanned["order"] is not None and scanned["order"]["state"] != "EXPIRED":
+            if scanned["order"] is not None:
                 ord_info = scanned["order"]
-                trade_id = f"{d_val}_{short_sym}_{ord_info['dir']}_{ord_info['entry']}"
-                candidates_by_day.setdefault(str(d_val), []).append({
-                    "id": trade_id,
-                    "is_latest_session": is_today,
-                    "date": str(d_val),
-                    "sym": short_sym,
-                    "sym_label": sym_label,
-                    "method_name": METHODS_META[method_key]["name"],
-                    "or_high": scanned["or_high"],
-                    "or_low": scanned["or_low"],
-                    "r2_text": scanned["r2_text"],
-                    "r2_explain": scanned["r2_explain"],
-                    "r3_explain": scanned["r3_explain"],
-                    "order": ord_info,
-                    "timeline": scanned["timeline"],
-                    "bars": scanned["bars"],
-                })
+                if ord_info["state"] == "EXPIRED":
+                    if is_today:
+                        expired_today.append((short_sym, ord_info, str(d_val)))
+                else:
+                    trade_id = f"{d_val}_{short_sym}_{ord_info['dir']}_{ord_info['entry']}"
+                    candidates_by_day.setdefault(str(d_val), []).append({
+                        "id": trade_id,
+                        "is_latest_session": is_today,
+                        "date": str(d_val),
+                        "sym": short_sym,
+                        "sym_label": sym_label,
+                        "method_name": METHODS_META[method_key]["name"],
+                        "or_high": scanned["or_high"],
+                        "or_low": scanned["or_low"],
+                        "r2_text": scanned["r2_text"],
+                        "r2_explain": scanned["r2_explain"],
+                        "r3_explain": scanned["r3_explain"],
+                        "order": ord_info,
+                        "timeline": scanned["timeline"],
+                        "bars": scanned["bars"],
+                    })
 
     # Enforce strict Cross-Symbol No-Overlap & 1-Loss Stop per day across MNQ and MES using exact NY timestamps
     all_journal_trades: list[dict] = []
     for d_str, day_cands in candidates_by_day.items():
-        # Sort by exact fill_ts (or signal_ts), and prioritize MNQ over MES on ties
+        is_latest_day = any(c.get("is_latest_session") for c in day_cands)
+        # On the live active session, prioritize earliest signal_ts (MNQ tiebreak) so a working PENDING Limit
+        # order is never orphaned mid-session; on historical days, sort by fill_ts or signal_ts.
         day_cands.sort(
             key=lambda x: (
-                pd.Timestamp(x["order"].get("fill_ts") or x["order"].get("signal_ts") or "2099-01-01 00:00:00-05:00"),
+                pd.Timestamp(
+                    (x["order"].get("signal_ts") if is_latest_day else (x["order"].get("fill_ts") or x["order"].get("signal_ts")))
+                    or "2099-01-01 00:00:00-05:00"
+                ),
                 0 if x["sym"] == "MNQ" else 1,
             )
         )
@@ -866,10 +1024,11 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
             t2 = day_cands[1]
             t2_ord = t2["order"]
             # 1-Loss Stop: if first trade closed at SL, block second trade
-            # No-Overlap: only allow second trade if its fill timestamp is strictly AFTER first trade's exit timestamp
+            # No-Overlap: only allow second trade after first trade has exited
             ts1_exit = pd.Timestamp(t1_ord["exit_ts"]) if t1_ord.get("exit_ts") else pd.Timestamp("2099-01-01 00:00:00-05:00")
-            ts2_fill = pd.Timestamp(t2_ord["fill_ts"]) if t2_ord.get("fill_ts") else pd.Timestamp("1970-01-01 00:00:00-05:00")
-            if t1_ord["state"] != "CLOSED_SL" and ts2_fill > ts1_exit:
+            t2_ref = t2_ord.get("fill_ts") or (t2_ord.get("signal_ts") if (is_latest_day and t2_ord.get("state") == "PENDING") else None)
+            ts2_check = pd.Timestamp(t2_ref) if t2_ref else pd.Timestamp("1970-01-01 00:00:00-05:00")
+            if t1_ord["state"] != "CLOSED_SL" and ts2_check > ts1_exit:
                 all_journal_trades.append(t2)
 
     all_journal_trades.sort(
@@ -887,14 +1046,22 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
             elif st == "OPEN":
                 if o.get("be_moved"):
                     dispatch_live_order_action("MOVE_SL_BREAKEVEN", jt["sym"], o, jt["date"])
-            elif st in ("CLOSED_TP", "CLOSED_SL", "BREAKEVEN", "EXPIRED"):
+            elif st in ("CLOSED_TP", "CLOSED_SL", "BREAKEVEN"):
                 dispatch_live_order_action(f"ORDER_{st}", jt["sym"], o, jt["date"])
 
+    # Dispatch ORDER_EXPIRED cancellation ONLY if a real PLACE_LIMIT was previously dispatched today
+    for exp_sym, exp_ord, exp_date in expired_today:
+        place_key = f"{exp_date}_{exp_sym}_PLACE_LIMIT_{exp_ord.get('entry')}_{exp_ord.get('orig_sl', exp_ord.get('sl'))}"
+        if place_key in DISPATCHED_EVENTS:
+            dispatch_live_order_action("ORDER_EXPIRED", exp_sym, exp_ord, exp_date)
+
+    today_ny_str = pd.Timestamp.now(tz="America/New_York").strftime("%Y-%m-%d")
     return {
         "method_key": method_key,
         "method_info": METHODS_META[method_key],
         "pair_mode": pair_mode,
         "is_cloud_env": IS_CLOUD_ENV,
+        "today_ny": today_ny_str,
         "left": results_by_sym.get("MNQ"),
         "right": results_by_sym.get("MES"),
         "journal": all_journal_trades,
@@ -1136,10 +1303,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         ⏳ Chưa có lệnh đang chờ (PENDING) trong phiên hôm nay. Khi xuất hiện hộp FVG, phiếu copy từng giá trị (Limit / SL / TP / Micro) sẽ hiện tại đây!
       </div>
 
-      <div style="display:flex; gap:10px; flex-wrap:wrap;">
+      <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
         <button class="tab-btn" style="background:#059669; color:#fff; border-color:#34d399;" onclick="saveAutoConfig()">💾 Lưu Cấu Hình</button>
         <button class="tab-btn" style="background:#7c3aed; color:#fff; border-color:#a855f7;" onclick="detectTelegramChat()">🔍 Tự Dò Chat ID</button>
         <button class="tab-btn" style="background:#0284c7; color:#fff; border-color:#38bdf8;" onclick="testFireOrder()">🚀 Bắn Thử Lệnh Nháp Qua Telegram</button>
+        <button class="tab-btn" id="btnPauseTonight" style="background:#b45309; color:#fff; border-color:#f59e0b;" onclick="togglePauseTonight()">⏸️ Tạm Nghỉ Đêm Nay (Né Tin Bão)</button>
+        <span id="pauseStatusBadge" class="pill-ok">🟢 Sẵn sàng bắn kèo</span>
         <span id="cfgSaveMsg" style="font-size:12.5px; color:#4ade80; align-self:center; font-weight:700;"></span>
       </div>
 
@@ -1183,6 +1352,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
       </div>
 
+      <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+        <button class="tab-btn" style="background:#0f766e; color:#fff; border-color:#2dd4bf;" onclick="checkProjectXAccounts()">🔍 Tự Lấy Account ID TopstepX</button>
+        <span id="pxAccountsBox" style="font-size:12px; color:#94a3b8;">Bấm nút sau khi nhập Username + API Key trên máy nhà để tự điền Numeric Account ID.</span>
+      </div>
+
       <div style="background:#090e1a; border:1px solid #1e293b; border-radius:8px; padding:10px 12px; font-size:12px; line-height:1.55; color:#cbd5e1;">
         <b style="color:var(--blue);">✅ Checklist 5 Luật Vàng Topstep 50K Đã Khóa Sẵn Trong Bot:</b><br>
         • <b>Tài khoản 50K:</b> Mục tiêu <b>+$3,000</b> | Max Loss Limit EOD: <b>-$2,000</b> (khóa ở $50,000 khi đóng ngày đạt $52,000).<br>
@@ -1222,11 +1396,30 @@ function copyVal(txt, label) {
 }
 
 let _cfgLoadedOnce = false;
-function renderAutoExecPanel(cfg, logs, isCloudEnv, leftSnap, rightSnap) {
+let _latestTodayNy = '';
+function renderAutoExecPanel(cfg, logs, isCloudEnv, leftSnap, rightSnap, todayNy) {
+  if (todayNy) _latestTodayNy = todayNy;
+  const effTodayNy = todayNy || _latestTodayNy;
   const ipBadge = document.getElementById('cloudIpGuardBadge');
   if (ipBadge) {
-    ipBadge.textContent = isCloudEnv ? '🔒 ĐANG Ở CLOUD: CHỈ BÁO TELEGRAM (CHẶN BẮN API)' : '🏠 ĐANG Ở MÁY MAC (HỢP LỆ CHẠY API)';
+    ipBadge.textContent = isCloudEnv ? '🔒 ĐANG Ở CLOUD: CHỈ BÁO TELEGRAM (CHẶN BẮN API)' : '🏠 ĐANG Ở MÁY NHÀ (HỢP LỆ CHẠY API)';
     ipBadge.className = isCloudEnv ? 'pill-wait' : 'pill-ok';
+  }
+  const pauseBadge = document.getElementById('pauseStatusBadge');
+  const pauseBtn = document.getElementById('btnPauseTonight');
+  const isPausedToday = Boolean(cfg && cfg.paused_date && effTodayNy && cfg.paused_date === effTodayNy);
+  if (pauseBadge && pauseBtn) {
+    if (isPausedToday) {
+      pauseBadge.textContent = `⏸️ ĐANG KHÓA ĐÊM NAY (${cfg.paused_date}) — NÉ TIN BÃO`;
+      pauseBadge.className = 'pill-wait';
+      pauseBtn.textContent = '▶️ Mở Lại Giao Dịch Đêm Nay';
+      pauseBtn.style.background = '#059669';
+    } else {
+      pauseBadge.textContent = '🟢 Sẵn sàng bắn kèo (Không tạm khóa)';
+      pauseBadge.className = 'pill-ok';
+      pauseBtn.textContent = '⏸️ Tạm Nghỉ Đêm Nay (Né Tin Bão)';
+      pauseBtn.style.background = '#b45309';
+    }
   }
   const activeSnap = [leftSnap, rightSnap].find(s => s && s.order && (s.order.state === 'PENDING' || s.order.state === 'OPEN'));
   const tBox = document.getElementById('liveTicketCopyBox');
@@ -1297,8 +1490,35 @@ async function detectTelegramChat() {
   const r = await fetch('/api/detect_telegram_chat', {method:'POST'});
   const d = await r.json();
   _cfgLoadedOnce = false;
-  renderAutoExecPanel(d.config, d.logs, d.is_cloud_env, null, null);
+  renderAutoExecPanel(d.config, d.logs, d.is_cloud_env, null, null, _latestTodayNy);
   document.getElementById('cfgSaveMsg').textContent = d.chat_id ? `✅ Đã bắt được Chat ID: ${d.chat_id}` : '⚠️ Chưa thấy tin nhắn — hãy mở @topsteptrade_bot bấm START rồi thử lại!';
+}
+
+async function togglePauseTonight() {
+  const r = await fetch('/api/toggle_pause_today', {method:'POST'});
+  const d = await r.json();
+  renderAutoExecPanel(d.config, d.logs, d.is_cloud_env, null, null, d.today_ny);
+  document.getElementById('cfgSaveMsg').textContent = d.paused_today
+    ? `⏸️ Đã KHÓA giao dịch đêm ${d.today_ny} để né tin bão!`
+    : `▶️ Đã MỞ LẠI giao dịch bình thường cho đêm ${d.today_ny}!`;
+}
+
+async function checkProjectXAccounts() {
+  const box = document.getElementById('pxAccountsBox');
+  box.textContent = '⏳ Đang hỏi danh sách tài khoản TopstepX...';
+  const r = await fetch('/api/projectx_accounts', {method:'POST'});
+  const d = await r.json();
+  if (d.ok && d.accounts && d.accounts.length) {
+    box.innerHTML = d.accounts.map(a =>
+      `<span style="color:#4ade80;">• ID: <b>${a.id}</b> | ${a.name || 'Account'} | Bal: $${Number(a.balance || 0).toLocaleString()}</span>`
+    ).join(' &nbsp;|&nbsp; ');
+    if (d.accounts.length === 1) {
+      _cfgLoadedOnce = false;
+      renderAutoExecPanel(d.config, d.logs, d.is_cloud_env, null, null, _latestTodayNy);
+    }
+  } else {
+    box.innerHTML = `<span style="color:#f87171;">⚠️ ${d.error || 'Không lấy được tài khoản'}</span>`;
+  }
 }
 
 function startWallClockTicker() {
@@ -1594,7 +1814,7 @@ async function refreshAll() {
 
     renderSymbolPanel('left', data.left);
     renderSymbolPanel('right', data.right);
-    renderAutoExecPanel(data.auto_exec_config, data.exec_logs, data.is_cloud_env, data.left, data.right);
+    renderAutoExecPanel(data.auto_exec_config, data.exec_logs, data.is_cloud_env, data.left, data.right, data.today_ny);
 
     JOURNAL_DATA = data.journal || [];
     // Automatically align journal filter if user switched to BTC pair
@@ -1721,29 +1941,94 @@ class MentorRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
             self.wfile.write(data)
+        elif parsed.path == "/api/toggle_pause_today":
+            today_ny = pd.Timestamp.now(tz="America/New_York").strftime("%Y-%m-%d")
+            cur_cfg = load_auto_exec_config()
+            new_paused = "" if cur_cfg.get("paused_date") == today_ny else today_ny
+            cfg = save_auto_exec_config({"paused_date": new_paused})
+            LIVE_CACHE.clear()
+            data = json.dumps({
+                "ok": True,
+                "paused_today": bool(new_paused),
+                "today_ny": today_ny,
+                "config": cfg,
+                "logs": EXEC_LOG_HISTORY[:10],
+                "is_cloud_env": IS_CLOUD_ENV,
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(data)
+        elif parsed.path == "/api/projectx_accounts":
+            res = fetch_projectx_accounts(load_auto_exec_config())
+            if res.get("ok") and len(res.get("accounts") or []) == 1:
+                save_auto_exec_config({"account_id": str(res["accounts"][0].get("id", ""))})
+            data = json.dumps({
+                **res,
+                "config": load_auto_exec_config(),
+                "logs": EXEC_LOG_HISTORY[:10],
+                "is_cloud_env": IS_CLOUD_ENV,
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(data)
         else:
             self.send_response(404)
             self.end_headers()
 
 
 def _precision_clock_worker() -> None:
-    """Wall-clock second-synchronized scanner: fires at :01.5 after every 5m bar close & every 15s in killzone."""
+    """Wall-clock second-synchronized scanner: fires at :01.5 after every 5m bar close & handles heartbeat + EOD sweep."""
     cloud_url = os.environ.get("RENDER_EXTERNAL_URL") or "https://topstep-night-sniper-v34.onrender.com"
     while True:
-        now = time.time()
-        rem = now % 15.0
-        target_offset = 1.5
-        wait_s = (target_offset - rem) if rem < target_offset else (15.0 - rem + target_offset)
-        time.sleep(max(0.5, wait_s))
+        now_ny = pd.Timestamp.now(tz="America/New_York")
+        hm = now_ny.hour * 100 + now_ny.minute
+        date_ny = now_ny.strftime("%Y-%m-%d")
+        is_weekday = now_ny.weekday() < 5
+
+        if is_weekday and (845 <= hm <= 1615):
+            now = time.time()
+            rem = now % 15.0
+            target_offset = 1.5
+            wait_s = (target_offset - rem) if rem < target_offset else (15.0 - rem + target_offset)
+            time.sleep(max(0.5, wait_s))
+        else:
+            time.sleep(60.0)
+            now_ny = pd.Timestamp.now(tz="America/New_York")
+            hm = now_ny.hour * 100 + now_ny.minute
+            date_ny = now_ny.strftime("%Y-%m-%d")
+            is_weekday = now_ny.weekday() < 5
+
         try:
+            # 1) Pre-market Daily Heartbeat (09:15–09:29 NY on weekdays -> 20:15/21:15 VN)
+            if is_weekday and (915 <= hm < 930):
+                node_tag = "CLOUD" if IS_CLOUD_ENV else "HOME"
+                hb_key = f"HEARTBEAT_{date_ny}_{node_tag}"
+                if hb_key not in DISPATCHED_EVENTS:
+                    DISPATCHED_EVENTS.add(hb_key)
+                    _save_dispatched_events(DISPATCHED_EVENTS)
+                    cfg = load_auto_exec_config()
+                    pause_note = " | ⏸️ ĐANG KHÓA NÉ TIN BÃO" if cfg.get("paused_date") == date_ny else " | 🟢 Sẵn sàng quét OR15 lúc 09:45 NY"
+                    _send_telegram_text(
+                        cfg,
+                        f"💓 *[PRE-MARKET HEARTBEAT {date_ny}]*\n"
+                        f"Trạm `{'☁️ Cloud' if IS_CLOUD_ENV else '🏠 Nhà'}` đang online 100% ({cfg.get('mode')}{pause_note}).",
+                    )
+
+            # 2) Exchange EOD Forced Safety Sweep (15:45–16:10 NY on weekdays)
+            if is_weekday and (1545 <= hm <= 1610):
+                run_exchange_eod_sweep(date_ny)
+
             snap = fetch_dual_live_and_journal(method_key="V34_SAFE", pair_mode="MNQ_MES")
             LIVE_CACHE["V34_SAFE_MNQ_MES"] = snap
             LIVE_CACHE_TS["V34_SAFE_MNQ_MES"] = time.time()
-            req = urllib.request.Request(
-                f"{cloud_url}/api/ledger",
-                headers={"User-Agent": "Mozilla/5.0 (compatible; TopstepNightSniperCloud/3.4)"},
-            )
-            urllib.request.urlopen(req, timeout=10).read()
+            if not IS_CLOUD_ENV:
+                req = urllib.request.Request(
+                    f"{cloud_url}/api/ledger",
+                    headers={"User-Agent": "Mozilla/5.0 (compatible; TopstepNightSniperCloud/3.4)"},
+                )
+                urllib.request.urlopen(req, timeout=10).read()
         except Exception:
             pass
 

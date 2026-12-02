@@ -45,6 +45,7 @@ RAW_DF_CACHE: dict = {}
 RAW_DF_TS: dict = {}
 HIST_DF_CACHE: dict = {}
 HIST_DF_TS: dict = {}
+PAST_DAY_SCAN_CACHE: dict = {}
 EXEC_LOG_HISTORY: list[dict] = []
 PROJECTX_SESSION_CACHE: dict = {"token": "", "ts": 0.0, "contracts": {}, "contracts_ts": 0.0, "active_orders": {}}
 
@@ -1006,27 +1007,33 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
                     day_df = df_all.tail(60)
             elif not is_today and len(day_df) < 12:
                 continue
-            scanned = _scan_day_session(day_df, d_val, ticker, pt_val, short_sym, sym_label, method_key=method_key, is_live_today=is_today)
-            if not is_today and scanned["order"] is not None:
-                ord_p = scanned["order"]
-                if ord_p["state"] == "PENDING":
-                    ord_p["state"] = "EXPIRED"
-                elif ord_p["state"] == "OPEN":
-                    last_c = float(day_df["close"].iloc[-1])
-                    last_t_vn = day_df.index[-1].tz_convert("Asia/Ho_Chi_Minh").strftime("%H:%M")
-                    pts_eod = (last_c - ord_p["entry"]) if ord_p["dir"] == "LONG" else (ord_p["entry"] - last_c)
-                    pnl_eod = round(pts_eod * pt_val * ord_p["micros"] - ord_p["micros"] * 2.20, 2)
-                    ord_p["realized_usd"] = pnl_eod
-                    ord_p["exit_time_vn"] = last_t_vn
-                    ord_p["exit_ts"] = str(day_df.index[-1])
-                    ord_p["closed_eod"] = True
-                    ord_p["state"] = "CLOSED_TP" if pnl_eod > 25.0 else ("CLOSED_SL" if pnl_eod < -25.0 else "BREAKEVEN")
-                    scanned["timeline"].append({
-                        "time_vn": last_t_vn,
-                        "tag": "ĐÓNG CUỐI PHIÊN (EOD)",
-                        "color": "#38bdf8",
-                        "text": f"Kết thúc phiên giao dịch tại {last_c:,.2f}, bot tự động tất toán lệnh trước giờ nghỉ ({pnl_eod:+.0f} USD).",
-                    })
+            cache_day_k = (ticker, str(d_val), int(len(day_df)), float(day_df["close"].iloc[-1]), float(day_df["ema600"].iloc[-1]))
+            if not is_today and cache_day_k in PAST_DAY_SCAN_CACHE:
+                scanned = PAST_DAY_SCAN_CACHE[cache_day_k]
+            else:
+                scanned = _scan_day_session(day_df, d_val, ticker, pt_val, short_sym, sym_label, method_key=method_key, is_live_today=is_today)
+                if not is_today and scanned["order"] is not None:
+                    ord_p = scanned["order"]
+                    if ord_p["state"] == "PENDING":
+                        ord_p["state"] = "EXPIRED"
+                    elif ord_p["state"] == "OPEN":
+                        last_c = float(day_df["close"].iloc[-1])
+                        last_t_vn = day_df.index[-1].tz_convert("Asia/Ho_Chi_Minh").strftime("%H:%M")
+                        pts_eod = (last_c - ord_p["entry"]) if ord_p["dir"] == "LONG" else (ord_p["entry"] - last_c)
+                        pnl_eod = round(pts_eod * pt_val * ord_p["micros"] - ord_p["micros"] * 2.20, 2)
+                        ord_p["realized_usd"] = pnl_eod
+                        ord_p["exit_time_vn"] = last_t_vn
+                        ord_p["exit_ts"] = str(day_df.index[-1])
+                        ord_p["closed_eod"] = True
+                        ord_p["state"] = "CLOSED_TP" if pnl_eod > 25.0 else ("CLOSED_SL" if pnl_eod < -25.0 else "BREAKEVEN")
+                        scanned["timeline"].append({
+                            "time_vn": last_t_vn,
+                            "tag": "ĐÓNG CUỐI PHIÊN (EOD)",
+                            "color": "#38bdf8",
+                            "text": f"Kết thúc phiên giao dịch tại {last_c:,.2f}, bot tự động tất toán lệnh trước giờ nghỉ ({pnl_eod:+.0f} USD).",
+                        })
+                if not is_today:
+                    PAST_DAY_SCAN_CACHE[cache_day_k] = scanned
             results_by_sym[short_sym] = scanned
             if scanned["order"] is not None:
                 ord_info = scanned["order"]
@@ -2109,6 +2116,7 @@ def _precision_clock_worker() -> None:
     """Wall-clock second-synchronized scanner: fires at :01.5 after every 5m bar close & handles heartbeat + EOD sweep."""
     cloud_url = os.environ.get("RENDER_EXTERNAL_URL") or "https://topstep-night-sniper-v34.onrender.com"
     last_update_check_ts = 0.0
+    last_cloud_ping_ts = 0.0
     while True:
         now_ny = pd.Timestamp.now(tz="America/New_York")
         hm = now_ny.hour * 100 + now_ny.minute
@@ -2152,13 +2160,16 @@ def _precision_clock_worker() -> None:
             LIVE_CACHE["V34_SAFE_MNQ_MES"] = snap
             LIVE_CACHE_TS["V34_SAFE_MNQ_MES"] = time.time()
             if not IS_CLOUD_ENV:
-                req = urllib.request.Request(
-                    f"{cloud_url}/api/ledger",
-                    headers={"User-Agent": "Mozilla/5.0 (compatible; TopstepNightSniperCloud/3.4)"},
-                )
-                urllib.request.urlopen(req, timeout=10).read()
-                if AUTO_SELF_UPDATE and (time.time() - last_update_check_ts) >= 120.0:
-                    last_update_check_ts = time.time()
+                now_ts = time.time()
+                if (now_ts - last_cloud_ping_ts) >= 300.0:
+                    last_cloud_ping_ts = now_ts
+                    req = urllib.request.Request(
+                        f"{cloud_url}/api/ledger",
+                        headers={"User-Agent": "Mozilla/5.0 (compatible; TopstepNightSniperCloud/3.4)"},
+                    )
+                    urllib.request.urlopen(req, timeout=10).read()
+                if AUTO_SELF_UPDATE and (now_ts - last_update_check_ts) >= 120.0:
+                    last_update_check_ts = now_ts
                     _maybe_self_update_from_github(force=False)
         except Exception:
             pass

@@ -1,6 +1,7 @@
 """Comprehensive automated production-safety & Topstep 50K compliance tests for live_mentor_bot.py."""
 
 import copy
+import json
 import sys
 import tempfile
 import unittest
@@ -345,6 +346,26 @@ class TestProductionSafety(_IsolatedStateMixin, unittest.TestCase):
         finally:
             bot.LIVE_CACHE.clear()
             bot.LIVE_CACHE.update(orig_cache)
+
+    def test_telegram_markdown_http400_retries_plaintext(self) -> None:
+        cfg = {"telegram_bot_token": "tok", "telegram_chat_id": "123"}
+        resp_ok = mock.MagicMock()
+        resp_ok.status = 200
+        resp_ok.__enter__.return_value = resp_ok
+        err_400 = bot.urllib.error.HTTPError("https://api.telegram.org", 400, "Bad Request", {}, None)
+        sent_bodies = []
+
+        def fake_open(req, timeout=8):
+            sent_bodies.append(json.loads(req.data.decode("utf-8")))
+            if len(sent_bodies) == 1:
+                raise err_400
+            return resp_ok
+
+        with mock.patch.object(bot.urllib.request, "urlopen", side_effect=fake_open):
+            out = bot._send_telegram_text(cfg, "Trạng thái: *PLACE_LIMIT*")
+            self.assertEqual(out, "HTTP_200")
+            self.assertEqual(sent_bodies[0].get("parse_mode"), "Markdown")
+            self.assertNotIn("parse_mode", sent_bodies[1])
 
     def test_real_live_journal_topstep_50k_audit(self) -> None:
         """Audit actual current live journal output against every Topstep 50K compliance rule."""

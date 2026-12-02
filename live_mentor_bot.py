@@ -15,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -191,14 +192,23 @@ def fetch_projectx_accounts(cfg: dict | None = None) -> dict:
 def _send_telegram_text(cfg: dict, msg_text: str) -> str:
     if not (cfg.get("telegram_bot_token") and cfg.get("telegram_chat_id")):
         return "SKIPPED"
-    try:
-        tg_url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/sendMessage"
-        tg_data = json.dumps({"chat_id": cfg["telegram_chat_id"], "text": msg_text, "parse_mode": "Markdown"}).encode("utf-8")
-        req = urllib.request.Request(tg_url, data=tg_data, headers={"Content-Type": "application/json"}, method="POST")
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            return f"HTTP_{resp.status}"
-    except Exception as e:
-        return f"ERR: {str(e)[:80]}"
+    tg_url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/sendMessage"
+    for use_md in (True, False):
+        try:
+            body: dict = {"chat_id": cfg["telegram_chat_id"], "text": msg_text}
+            if use_md:
+                body["parse_mode"] = "Markdown"
+            tg_data = json.dumps(body).encode("utf-8")
+            req = urllib.request.Request(tg_url, data=tg_data, headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                return f"HTTP_{resp.status}"
+        except urllib.error.HTTPError as e:
+            if use_md and e.code == 400:
+                continue  # Fallback to plain text if Markdown entity parsing fails
+            return f"ERR: HTTP_{e.code}"
+        except Exception as e:
+            return f"ERR: {str(e)[:80]}"
+    return "ERR: TELEGRAM_FAILED"
 
 
 def run_exchange_eod_sweep(date_ny_str: str) -> str:
@@ -410,7 +420,7 @@ def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, dat
         dir_vi = "MUA (BUY LIMIT)" if payload["direction"] == "LONG" else "BÁN (SELL LIMIT)"
         msg = (
             f"🎯 *[{node_tag}] TOPSTEP 50K NIGHT SNIPER v3.4*\n"
-            f"• Trạng thái: *{action_type}*\n"
+            f"• Trạng thái: `{action_type}`\n"
             f"• Mã: *{sym}* | Lệnh: *{dir_vi} {payload['micros']} Micro*\n"
             f"• Giá vào Limit: `{entry_p:.2f}`\n"
             f"• Cắt lỗ khóa cứng: `{sl_p:.2f}` (`-${payload['max_risk_usd']:.0f}` | `{sl_ticks}` ticks)\n"
@@ -2131,7 +2141,7 @@ def _precision_clock_worker() -> None:
                     _send_telegram_text(
                         cfg,
                         f"💓 *[PRE-MARKET HEARTBEAT {date_ny}]*\n"
-                        f"Trạm `{'☁️ Cloud' if IS_CLOUD_ENV else '🏠 Nhà'}` đang online 100% ({cfg.get('mode')}{pause_note}).",
+                        f"Trạm `{'☁️ Cloud' if IS_CLOUD_ENV else '🏠 Nhà'}` đang online 100% (`{cfg.get('mode')}`{pause_note}).",
                     )
 
             # 2) Exchange EOD Forced Safety Sweep (15:45–16:10 NY on weekdays)

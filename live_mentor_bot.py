@@ -2172,11 +2172,14 @@ def _precision_clock_worker() -> None:
                 now_ts = time.time()
                 if (now_ts - last_cloud_ping_ts) >= 300.0:
                     last_cloud_ping_ts = now_ts
-                    req = urllib.request.Request(
-                        f"{cloud_url}/api/ledger",
-                        headers={"User-Agent": "Mozilla/5.0 (compatible; TopstepNightSniperCloud/3.4)"},
-                    )
-                    urllib.request.urlopen(req, timeout=10).read()
+                    try:
+                        req = urllib.request.Request(
+                            f"{cloud_url}/api/ledger",
+                            headers={"User-Agent": "Mozilla/5.0 (compatible; TopstepNightSniperCloud/3.4)"},
+                        )
+                        urllib.request.urlopen(req, timeout=10).read()
+                    except Exception:
+                        pass
                 if AUTO_SELF_UPDATE and (now_ts - last_update_check_ts) >= 120.0:
                     last_update_check_ts = now_ts
                     _maybe_self_update_from_github(force=False)

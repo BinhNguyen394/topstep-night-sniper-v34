@@ -190,7 +190,9 @@ def fetch_projectx_accounts(cfg: dict | None = None) -> dict:
         return {"ok": False, "error": str(e), "accounts": []}
 
 
-def _send_telegram_text(cfg: dict, msg_text: str) -> str:
+def _send_telegram_text(cfg: dict, msg_text: str, force: bool = False) -> str:
+    if IS_CLOUD_ENV and not force and os.environ.get("CLOUD_TELEGRAM_NOTIFY", "") != "1":
+        return "SKIPPED_CLOUD_SILENT"
     if not (cfg.get("telegram_bot_token") and cfg.get("telegram_chat_id")):
         return "SKIPPED"
     tg_url = f"https://api.telegram.org/bot{cfg['telegram_bot_token']}/sendMessage"
@@ -430,7 +432,7 @@ def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, dat
             f"• Chốt lời (+2.0R): `{tp_p:.2f}` (`+${payload['expected_tp_usd']:.0f}` | `{tp_ticks}` ticks)\n"
             f"• Sàn TopstepX: {px_tg_line}"
         )
-        results["telegram"] = _send_telegram_text(cfg, msg)
+        results["telegram"] = _send_telegram_text(cfg, msg, force=is_test)
 
     log_entry = {
         "time_vn": time.strftime("%H:%M:%S", time.localtime()),

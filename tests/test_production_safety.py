@@ -227,12 +227,16 @@ class TestProductionSafety(_IsolatedStateMixin, unittest.TestCase):
 
     def test_live_session_signal_sort_prevents_orphan_and_fires_order_expired(self) -> None:
         bot.save_auto_exec_config({"mode": "TELEGRAM_MANUAL", "telegram_bot_token": "", "telegram_chat_id": ""})
-        d_str = "2026-12-01"
+        now_ny = pd.Timestamp.now(tz="America/New_York")
+        d_str = now_ny.strftime("%Y-%m-%d")
         df_full = _make_5m_day(d_str)
-        df_dummy = df_full[df_full["date_ny"] == pd.Timestamp(d_str).date()].copy()
+        df_dummy = df_full[df_full["date_ny"] == now_ny.date()].copy()
+        sig_mes = (now_ny - pd.Timedelta(minutes=6)).isoformat()
+        sig_mnq = (now_ny - pd.Timedelta(minutes=2)).isoformat()
+        fill_mnq = (now_ny - pd.Timedelta(minutes=1)).isoformat()
 
-        # Simulate today's scan where MES signalled FIRST (09:50) PENDING (placed earlier),
-        # and MNQ signalled SECOND (10:05) and already filled (10:15).
+        # Simulate today's scan where MES signalled FIRST PENDING (placed earlier),
+        # and MNQ signalled SECOND and already filled.
         # Live-session signal_ts ordering MUST keep MES as accepted_first so MES limit order isn't orphaned!
         mes_scan = {
             "short_sym": "MES", "sym_label": "MES", "or_locked": True, "or_high": 5800.0, "or_low": 5790.0,
@@ -240,7 +244,7 @@ class TestProductionSafety(_IsolatedStateMixin, unittest.TestCase):
             "order": {
                 "dir": "LONG", "state": "PENDING", "micros": 4, "entry": 5805.25, "sl": 5796.25,
                 "orig_sl": 5796.25, "tp": 5823.25, "be_trig": 5817.0, "risk_usd": 188.8, "tp_usd": 351.2,
-                "signal_ts": f"{d_str} 09:50:00-05:00", "fill_ts": None, "exit_ts": None, "be_moved": False,
+                "signal_ts": sig_mes, "fill_ts": None, "exit_ts": None, "be_moved": False,
             },
         }
         mnq_scan = {
@@ -249,7 +253,7 @@ class TestProductionSafety(_IsolatedStateMixin, unittest.TestCase):
             "order": {
                 "dir": "LONG", "state": "OPEN", "micros": 2, "entry": 20110.0, "sl": 20065.0,
                 "orig_sl": 20065.0, "tp": 20200.0, "be_trig": 20168.5, "risk_usd": 184.4, "tp_usd": 355.6,
-                "signal_ts": f"{d_str} 10:05:00-05:00", "fill_ts": f"{d_str} 10:15:00-05:00", "exit_ts": None, "be_moved": False,
+                "signal_ts": sig_mnq, "fill_ts": fill_mnq, "exit_ts": None, "be_moved": False,
             },
         }
 
@@ -268,16 +272,29 @@ class TestProductionSafety(_IsolatedStateMixin, unittest.TestCase):
             self.assertEqual(snap["journal"][0]["sym"], "MES")
             self.assertIn(("PLACE_LIMIT", "MES"), dispatched_calls)
 
-        # Now MES expires; because PLACE_LIMIT for MES is in DISPATCHED_EVENTS, ORDER_EXPIRED MUST fire!
+        # Yahoo basis-drift stability: same signal_ts with 0.5pt drifted entry/sl MUST NOT re-fire PLACE_LIMIT!
+        drifted_mes = copy.deepcopy(mes_scan["order"])
+        drifted_mes["entry"] = 5805.75
+        drifted_mes["orig_sl"] = 5796.75
+        res_drift = bot.dispatch_live_order_action("PLACE_LIMIT", "MES", drifted_mes, d_str)
+        self.assertEqual(res_drift["status"], "ALREADY_DISPATCHED")
+
+        # Now MES expires (even with drifted price) AND a 50-minute stale MNQ PENDING becomes day_cands[0]:
+        # ORDER_EXPIRED MUST fire for MES, while stale >15m MNQ PENDING MUST NOT fire zombie PLACE_LIMIT!
         mes_exp = copy.deepcopy(mes_scan)
         mes_exp["order"]["state"] = "EXPIRED"
-        mnq_fresh = copy.deepcopy(mnq_scan)
+        mes_exp["order"]["entry"] = 5805.75
+        mnq_stale = copy.deepcopy(mnq_scan)
+        mnq_stale["order"]["state"] = "PENDING"
+        mnq_stale["order"]["fill_ts"] = None
+        mnq_stale["order"]["signal_ts"] = (now_ny - pd.Timedelta(minutes=50)).isoformat()
         dispatched_calls.clear()
         with mock.patch.object(bot, "_get_symbol_df", return_value=df_dummy), \
-             mock.patch.object(bot, "_scan_day_session", side_effect=[mnq_fresh, mes_exp]), \
+             mock.patch.object(bot, "_scan_day_session", side_effect=[mnq_stale, mes_exp]), \
              mock.patch.object(bot, "dispatch_live_order_action", side_effect=spy_dispatch):
             bot.fetch_dual_live_and_journal()
             self.assertIn(("ORDER_EXPIRED", "MES"), dispatched_calls)
+            self.assertNotIn(("PLACE_LIMIT", "MNQ"), dispatched_calls)
 
     def test_projectx_be_missing_stop_fallback_and_live_bars_fallback(self) -> None:
         today_ny = pd.Timestamp.now(tz="America/New_York").strftime("%Y-%m-%d")

@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -249,8 +249,9 @@ def run_exchange_eod_sweep(date_ny_str: str) -> str:
 def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, date_str: str, is_test: bool = False) -> dict:
     """Send ProjectX order (from local home IP only, with exchange duplicate lock & response validation) + Telegram report."""
     cfg = load_auto_exec_config()
-    key_sl = order_dict.get("orig_sl", order_dict.get("sl")) if action_type == "PLACE_LIMIT" else order_dict.get("sl")
-    event_key = f"{date_str}_{sym}_{action_type}_{order_dict.get('entry')}_{key_sl}"
+    # Deduplicate by stable signal_ts (prevents Yahoo graft 0.25-tick basis drift from re-firing duplicate alerts/orders!)
+    sig_id = str(order_dict.get("signal_ts") or f"{order_dict.get('entry')}_{order_dict.get('orig_sl', order_dict.get('sl'))}")
+    event_key = f"{date_str}_{sym}_{action_type}_{sig_id}"
     if not is_test and event_key in DISPATCHED_EVENTS:
         return {"status": "ALREADY_DISPATCHED", "event_key": event_key}
 
@@ -1094,12 +1095,17 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
     )
 
     # Auto-Dispatch Live Orders for today's active session (after No-Overlap & 1-Loss Stop validation)
+    now_ny_cur = pd.Timestamp.now(tz="America/New_York")
     for jt in all_journal_trades:
         if jt.get("is_latest_session"):
             o = jt["order"]
             st = o.get("state")
             if st == "PENDING":
-                dispatch_live_order_action("PLACE_LIMIT", jt["sym"], o, jt["date"])
+                sig_ts_str = o.get("signal_ts")
+                sig_age_sec = (now_ny_cur - pd.Timestamp(sig_ts_str)).total_seconds() if sig_ts_str else 0.0
+                # Never fire a fresh PLACE_LIMIT on a stale signal > 15 min old (e.g. unblocked 50m later when first order expires)
+                if sig_age_sec <= 900.0:
+                    dispatch_live_order_action("PLACE_LIMIT", jt["sym"], o, jt["date"])
             elif st == "OPEN":
                 if o.get("be_moved"):
                     dispatch_live_order_action("MOVE_SL_BREAKEVEN", jt["sym"], o, jt["date"])
@@ -1108,7 +1114,8 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
 
     # Dispatch ORDER_EXPIRED cancellation ONLY if a real PLACE_LIMIT was previously dispatched today
     for exp_sym, exp_ord, exp_date in expired_today:
-        place_key = f"{exp_date}_{exp_sym}_PLACE_LIMIT_{exp_ord.get('entry')}_{exp_ord.get('orig_sl', exp_ord.get('sl'))}"
+        exp_sig_id = str(exp_ord.get("signal_ts") or f"{exp_ord.get('entry')}_{exp_ord.get('orig_sl', exp_ord.get('sl'))}")
+        place_key = f"{exp_date}_{exp_sym}_PLACE_LIMIT_{exp_sig_id}"
         if place_key in DISPATCHED_EVENTS:
             dispatch_live_order_action("ORDER_EXPIRED", exp_sym, exp_ord, exp_date)
 
@@ -2177,6 +2184,6 @@ def _precision_clock_worker() -> None:
 
 if __name__ == "__main__":
     threading.Thread(target=_precision_clock_worker, daemon=True).start()
-    server = HTTPServer(("0.0.0.0", PORT), MentorRequestHandler)
+    server = ThreadingHTTPServer(("0.0.0.0", PORT), MentorRequestHandler)
     print(f"🚀 Topstep 50K Night Sniper v3.4 (MNQ + MES) running 24/7 at http://localhost:{PORT} (IS_CLOUD_ENV={IS_CLOUD_ENV})")
     server.serve_forever()

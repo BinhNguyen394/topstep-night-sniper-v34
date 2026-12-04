@@ -206,9 +206,9 @@ class TestProductionSafety(_IsolatedStateMixin, unittest.TestCase):
             sub.loc[idx_ts, ["atr", "atr_slow"]] = [12.0, 12.0]
             if hm <= 940:
                 sub.loc[idx_ts, ["high", "low"]] = [20006.0, 19999.0]
-        # Inject a clean bullish FVG inside window [945..1230] whose gap never fills by expiry -> EXPIRED
+        # Inject a clean bullish FVG inside window [945..1330] whose gap never fills by expiry -> EXPIRED
         ts_all = list(sub.index)
-        sig_pos = [idx for idx, t in enumerate(ts_all) if t.hour * 100 + t.minute == 1225][0]
+        sig_pos = [idx for idx, t in enumerate(ts_all) if t.hour * 100 + t.minute == 1320][0]
         sub.iloc[sig_pos - 2, sub.columns.get_loc("high")] = 20008.0
         sub.iloc[sig_pos - 1, sub.columns.get_loc("low")] = 20008.5
         sub.iloc[sig_pos - 1, sub.columns.get_loc("high")] = 20020.0

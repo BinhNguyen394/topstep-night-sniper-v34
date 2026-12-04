@@ -643,7 +643,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
         atr = max(float(atrs[i]), 1e-4)
         atr_slow = max(float(atrs_slow[i]), 1e-4)
         vwap = float(vwaps[i])
-        in_window = True if is_247 else (945 <= hm <= 1230)
+        in_window = True if is_247 else (945 <= hm <= 1330)
 
         if active_order is not None:
             st = active_order["state"]
@@ -1235,7 +1235,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </span>
     </div>
     <div class="method-desc-bar" id="methodDescText">
-      💡 <b>Quy tắc thực chiến đã khóa cứng:</b> Quét song song cả <b>MNQ (NAS100)</b> và <b>MES (US500)</b> trong khung 21:45 – 00:30 VN, nhưng <b>tại 1 thời điểm chỉ vào tối đa 1 lệnh duy nhất (No-Overlap — ưu tiên MNQ)</b>, khóa cứng rủi ro tối đa <b>-$200/lệnh (Trần 6 Micro)</b>, tự kéo SL về Hòa vốn ở +1.3R, chốt lời ở +2.0R, và thua 1 lệnh là khóa nghỉ hết đêm (1-Loss Stop).
+      💡 <b>Quy tắc thực chiến đã khóa cứng:</b> Quét song song cả <b>MNQ (NAS100)</b> và <b>MES (US500)</b> trong khung 21:45 – 01:30 VN (09:45 – 13:30 NY, né tin FOMC 14:00 NY), nhưng <b>tại 1 thời điểm chỉ vào tối đa 1 lệnh duy nhất (No-Overlap — ưu tiên MNQ)</b>, khóa cứng rủi ro tối đa <b>-$200/lệnh (Trần 6 Micro)</b>, tự kéo SL về Hòa vốn ở +1.3R, chốt lời ở +2.0R, và thua 1 lệnh là khóa nghỉ hết đêm (1-Loss Stop).
     </div>
   </div>
 

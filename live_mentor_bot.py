@@ -48,6 +48,26 @@ HIST_DF_TS: dict = {}
 PAST_DAY_SCAN_CACHE: dict = {}
 EXEC_LOG_HISTORY: list[dict] = []
 PROJECTX_SESSION_CACHE: dict = {"token": "", "ts": 0.0, "contracts": {}, "contracts_ts": 0.0, "active_orders": {}}
+SYSTEM_HEALTH: dict = {
+    "started_ts": time.time(),
+    "last_ok_ts": 0.0,
+    "consecutive_errors": 0,
+    "last_error": "",
+    "data_blind_alerted": False,
+    "home_node_last_ping_ts": 0.0,
+    "home_node_last_date": "",
+    "home_node_mode": "",
+    "home_node_paused_date": "",
+}
+NEWS_CALENDAR_CACHE: dict = {"ts": 0.0, "raw": []}
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write via sibling temp file + atomic replace so mid-write power loss cannot corrupt JSON state."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(text, encoding="utf-8")
+    tmp_path.replace(path)
 
 
 def _load_dispatched_events() -> set[str]:
@@ -63,9 +83,8 @@ def _load_dispatched_events() -> set[str]:
 
 def _save_dispatched_events(events: set[str]) -> None:
     try:
-        DISPATCHED_PATH.parent.mkdir(parents=True, exist_ok=True)
         trimmed = sorted(events)[-300:]
-        DISPATCHED_PATH.write_text(json.dumps(trimmed, indent=2), encoding="utf-8")
+        _atomic_write_text(DISPATCHED_PATH, json.dumps(trimmed, indent=2))
     except Exception:
         pass
 
@@ -107,8 +126,7 @@ def save_auto_exec_config(new_cfg: dict) -> dict:
         if k in new_cfg:
             cfg[k] = new_cfg[k]
     try:
-        EXEC_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        EXEC_CONFIG_PATH.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+        _atomic_write_text(EXEC_CONFIG_PATH, json.dumps(cfg, indent=2, ensure_ascii=False))
     except Exception:
         pass
     return cfg
@@ -214,11 +232,11 @@ def _send_telegram_text(cfg: dict, msg_text: str, force: bool = False) -> str:
     return "ERR: TELEGRAM_FAILED"
 
 
-def run_exchange_eod_sweep(date_ny_str: str) -> str:
-    """Guaranteed 15:45 NY exchange-level sweep: cancel any working orders & close any open MNQ/MES positions."""
+def run_exchange_eod_sweep(date_ny_str: str, reason: str = "EOD SWEEP 03:45 VN", key_prefix: str = "EOD_SWEEP") -> str:
+    """Guaranteed exchange-level sweep (15:45 NY EOD or 13:55 NY FOMC guard): cancel working orders & flatten open positions."""
     if IS_CLOUD_ENV:
         return "SKIPPED_CLOUD_IP"
-    sweep_key = f"EOD_SWEEP_{date_ny_str}"
+    sweep_key = f"{key_prefix}_{date_ny_str}"
     if sweep_key in DISPATCHED_EVENTS:
         return "ALREADY_SWEPT"
     cfg = load_auto_exec_config()
@@ -241,11 +259,68 @@ def run_exchange_eod_sweep(date_ny_str: str) -> str:
             _px_check_ok(_projectx_post(base, "/api/Position/closeContract", {"accountId": acct_id, "contractId": cid}, token=token), "Position/closeContract")
             closed.append(cid)
         if cancelled or closed:
-            _send_telegram_text(cfg, f"🧹 *[EOD SWEEP 03:45 VN]* Đã tự động dọn sạch sàn TopstepX trước giờ nghỉ: Hủy `{len(cancelled)}` lệnh chờ, đóng `{len(closed)}` vị thế.")
+            _send_telegram_text(cfg, f"🧹 *[{reason}]* Đã tự động dọn sạch sàn TopstepX: Hủy `{len(cancelled)}` lệnh chờ, đóng `{len(closed)}` vị thế.")
         return f"SWEPT_C{len(cancelled)}_P{len(closed)}"
     except Exception as e:
-        _send_telegram_text(cfg, f"⚠️ *[CẢNH BÁO EOD SWEEP 03:45 VN]* Lỗi khi quét đóng cuối phiên: `{str(e)[:120]}` — Vui lòng kiểm tra TopstepX!")
+        _send_telegram_text(cfg, f"⚠️ *[CẢNH BÁO {reason}]* Lỗi khi quét đóng lệnh trên sàn: `{str(e)[:120]}` — Vui lòng kiểm tra TopstepX!")
         return f"ERR: {str(e)[:80]}"
+
+
+def fetch_today_red_news(date_ny_str: str | None = None) -> dict:
+    """Fetch USD High-Impact macro calendar (FOMC/CPI/PPI/NFP) from ForexFactory weekly JSON with 3h cache."""
+    target_date = date_ny_str or pd.Timestamp.now(tz="America/New_York").strftime("%Y-%m-%d")
+    now = time.time()
+    raw_items = NEWS_CALENDAR_CACHE.get("raw") or []
+    feed_ok = bool(raw_items) and (now - float(NEWS_CALENDAR_CACHE.get("ts", 0.0))) < 10800.0
+    if not feed_ok:
+        try:
+            req = urllib.request.Request(
+                "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+                headers={"User-Agent": "Mozilla/5.0 (TopstepNightSniper/3.4)"},
+            )
+            with urllib.request.urlopen(req, timeout=4) as resp:
+                parsed = json.loads(resp.read().decode("utf-8"))
+                if isinstance(parsed, list):
+                    raw_items = parsed
+                    NEWS_CALENDAR_CACHE["raw"] = raw_items
+                    NEWS_CALENDAR_CACHE["ts"] = now
+                    feed_ok = True
+        except Exception:
+            feed_ok = bool(raw_items)
+
+    events: list[dict] = []
+    has_fomc = False
+    for ev in raw_items:
+        if ev.get("country") != "USD" or ev.get("impact") != "High":
+            continue
+        ev_date_raw = str(ev.get("date") or "")
+        if not ev_date_raw:
+            continue
+        try:
+            ts = pd.Timestamp(ev_date_raw)
+            ts_ny = ts.tz_localize("America/New_York") if ts.tzinfo is None else ts.tz_convert("America/New_York")
+            if ts_ny.strftime("%Y-%m-%d") != target_date:
+                continue
+            t_ny = ts_ny.strftime("%H:%M")
+            t_vn = ts_ny.tz_convert("Asia/Ho_Chi_Minh").strftime("%H:%M")
+        except Exception:
+            continue
+        title = str(ev.get("title") or "").strip()
+        low_title = title.lower()
+        if "fomc" in low_title or "federal funds rate" in low_title:
+            has_fomc = True
+        events.append({"time_ny": t_ny, "time_vn": t_vn, "title": title})
+
+    summary = ", ".join(f"{e['time_vn']} VN {e['title']}" for e in events[:3])
+    if len(events) > 3:
+        summary += f" (+{len(events) - 3} tin)"
+    return {
+        "ok": feed_ok,
+        "date_ny": target_date,
+        "events": events,
+        "has_fomc": has_fomc,
+        "summary": summary,
+    }
 
 
 def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, date_str: str, is_test: bool = False) -> dict:
@@ -539,7 +614,7 @@ def _dl_projectx_live_bars(sym: str) -> pd.DataFrame | None:
 
 
 def _get_symbol_df(ticker: str) -> pd.DataFrame:
-    """Fast split-cache: download 60d history once/hour + 2d live tail, clean ^NDX/^GSPC graft, and optional ProjectX 0-delay bars."""
+    """Fast split-cache: download 60d history once/hour + 2d live tail, hardened ^NDX/^GSPC graft, and optional ProjectX 0-delay bars."""
     now = time.time()
     if ticker in RAW_DF_CACHE and (now - RAW_DF_TS.get(ticker, 0)) < 12.0:
         return RAW_DF_CACHE[ticker]
@@ -556,6 +631,8 @@ def _get_symbol_df(ticker: str) -> pd.DataFrame:
         df = pd.concat([base_hist, tail_df])
         df = df[~df.index.duplicated(keep="last")].sort_index()
         df = df[df.index >= pd.Timestamp("2026-10-08", tz="America/New_York")]
+        if df.empty:
+            raise RuntimeError(f"Empty Yahoo bars returned for {ticker}")
 
         # If running on home Mac/Chromebook with ProjectX API enabled, overlay genuine 0-delay CME TopstepX bars
         short_sym = "MNQ" if "NQ" in ticker else "MES"
@@ -567,37 +644,45 @@ def _get_symbol_df(ticker: str) -> pd.DataFrame:
             df = pd.concat([df, px_bars])
             df = df[~df.index.duplicated(keep="last")].sort_index()
         else:
-            # Eliminate 10-minute free Yahoo CME delay cleanly using completed bars basis & futures median volume
+            # Eliminate 10-minute free Yahoo CME delay using completed RTH bars basis & sanity-checked cash graft
             rt_map = {"NQ=F": "^NDX", "ES=F": "^GSPC"}
             if ticker in rt_map and len(df) >= 15:
                 try:
                     ix = _dl_yf_bars(rt_map[ticker], "2d")
-                    common = df.index.intersection(ix.index)
-                    # Exclude the final partial/delayed NQ=F bar when estimating futures-to-cash basis!
-                    common_closed = common[:-1] if len(common) >= 6 else common
-                    if len(common_closed) >= 5:
-                        basis = float((df.loc[common_closed, "close"] - ix.loc[common_closed, "close"]).tail(12).median())
+                    if ix is not None and not ix.empty:
                         now_ny = pd.Timestamp.now(tz="America/New_York")
-                        # Drop the delayed partial final bar of NQ=F if ^NDX has fresher data at/after it
                         last_fut_ts = df.index[-1]
-                        if (now_ny - last_fut_ts) < pd.Timedelta(minutes=25) and len(ix[ix.index >= last_fut_ts]) > 0:
-                            df = df.iloc[:-1]
-                        newer = ix[ix.index > df.index[-1]].copy()
-                        if len(newer) > 0:
-                            med_fut_vol = float(df["volume"].tail(12).median()) or 10000.0
-                            for col in ("open", "high", "low", "close"):
-                                newer[col] = ((newer[col] + basis) * 4.0).round() / 4.0
-                            newer["volume"] = med_fut_vol
-                            df = pd.concat([df, newer])
+                        target_date = now_ny.date()
+                        common = df.index.intersection(ix.index)
+                        same_day_common = common[common.date == target_date]
+                        basis_pool = same_day_common[:-1] if len(same_day_common) >= 6 else (common[:-1] if len(common) >= 6 else common)
+                        if len(basis_pool) >= 4:
+                            basis = float((df.loc[basis_pool, "close"] - ix.loc[basis_pool, "close"]).tail(12).median())
+                            ref_px = max(1.0, float(df["close"].iloc[-1]))
+                            if math.isfinite(basis) and abs(basis) < ref_px * 0.05:
+                                if (now_ny - last_fut_ts) < pd.Timedelta(minutes=25) and len(ix[ix.index >= last_fut_ts]) > 0:
+                                    df = df.iloc[:-1]
+                                ix_hm = ix.index.hour * 100 + ix.index.minute
+                                newer = ix[(ix.index > df.index[-1]) & (ix.index.date == target_date) & (ix_hm >= 930) & (ix_hm <= 1600)].copy()
+                                if len(newer) > 0:
+                                    med_fut_vol = float(df["volume"].tail(12).median()) or 10000.0
+                                    for col in ("open", "high", "low", "close"):
+                                        newer[col] = ((newer[col] + basis) * 4.0).round() / 4.0
+                                    newer["volume"] = med_fut_vol
+                                    df = pd.concat([df, newer])
                 except Exception:
                     pass
 
         df_prep = prepare_session_dataframe(df)
         RAW_DF_CACHE[ticker] = df_prep
         RAW_DF_TS[ticker] = now
+        SYSTEM_HEALTH["last_ok_ts"] = now
+        SYSTEM_HEALTH["last_error"] = ""
         return df_prep
-    except Exception:
-        if ticker in RAW_DF_CACHE:
+    except Exception as e:
+        SYSTEM_HEALTH["last_error"] = f"{ticker}: {str(e)[:120]}"
+        SYSTEM_HEALTH["consecutive_errors"] = int(SYSTEM_HEALTH.get("consecutive_errors", 0)) + 1
+        if ticker in RAW_DF_CACHE and (now - RAW_DF_TS.get(ticker, 0)) < 300.0:
             return RAW_DF_CACHE[ticker]
         raise
 
@@ -1128,6 +1213,7 @@ def fetch_dual_live_and_journal(method_key: str = "V34_SAFE", pair_mode: str = "
         "pair_mode": pair_mode,
         "is_cloud_env": IS_CLOUD_ENV,
         "today_ny": today_ny_str,
+        "today_red_news": fetch_today_red_news(today_ny_str),
         "left": results_by_sym.get("MNQ"),
         "right": results_by_sym.get("MES"),
         "journal": all_journal_trades,
@@ -1256,6 +1342,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .rule-chip.safe { background: var(--green-soft); color: #34d399; border: 1px solid var(--green-border); }
   .rule-chip.pair { background: var(--blue-soft); color: #7dd3fc; border: 1px solid var(--blue-border); }
+  .rule-chip.news-alert { background: var(--red-soft); color: #fda4af; border: 1px solid rgba(244, 63, 94, 0.35); }
   .method-desc-bar {
     width: 100%;
     font-size: 12.5px;
@@ -1594,6 +1681,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <input type="hidden" id="pairSelect" value="MNQ_MES">
       <span class="rule-chip safe">Night Sniper v3.4 Safe • SL Tối đa -$200 • Trần 6 Micro • No-Overlap • 1-Loss Stop</span>
       <span class="rule-chip pair">Cặp chiến lược: MNQ (NAS100) + MES (US500)</span>
+      <span class="rule-chip safe" id="redNewsBadge">Lịch Tin Đỏ USD: Đang kiểm tra...</span>
     </div>
     <div class="method-desc-bar" id="methodDescText">
       <b>Quy tắc thực chiến:</b> Quét song song <b>MNQ (NAS100)</b> và <b>MES (US500)</b> trong khung <b>21:45 – 01:30 VN</b> (09:45 – 13:30 NY, né FOMC 14:00 NY), tại 1 thời điểm chỉ vào tối đa 1 lệnh (No-Overlap — ưu tiên MNQ), SL tối đa -$200/lệnh, kéo Hòa vốn ở +1.3R, chốt lời +2.0R, thua 1 lệnh nghỉ hết đêm.
@@ -2267,6 +2355,17 @@ async function refreshAll() {
     if (data.method_info) {
       document.getElementById('methodDescText').innerHTML = `💡 <b>Cơ chế hoạt động của ${data.method_info.name}:</b> ${data.method_info.desc}`;
     }
+    const newsEl = document.getElementById('redNewsBadge');
+    if (newsEl && data.today_red_news) {
+      const evs = data.today_red_news.events || [];
+      if (evs.length > 0) {
+        newsEl.className = 'rule-chip news-alert';
+        newsEl.textContent = `Tin Đỏ USD hôm nay: ${data.today_red_news.summary}`;
+      } else {
+        newsEl.className = 'rule-chip safe';
+        newsEl.textContent = data.today_red_news.ok ? 'Lịch Tin Đỏ USD hôm nay: Sạch' : 'Lịch Tin Đỏ USD: Offline';
+      }
+    }
 
     renderSymbolPanel('left', data.left);
     renderSymbolPanel('right', data.right);
@@ -2338,6 +2437,24 @@ class MentorRequestHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(data)
+        elif parsed.path == "/api/health":
+            now_t = time.time()
+            home_ts = float(SYSTEM_HEALTH.get("home_node_last_ping_ts") or 0.0)
+            health_payload = {
+                "ok": int(SYSTEM_HEALTH.get("consecutive_errors", 0)) < 4,
+                "node": "CLOUD" if IS_CLOUD_ENV else "HOME",
+                "uptime_sec": round(now_t - float(SYSTEM_HEALTH.get("started_ts", now_t)), 1),
+                "consecutive_errors": int(SYSTEM_HEALTH.get("consecutive_errors", 0)),
+                "last_ok_age_sec": round(now_t - float(SYSTEM_HEALTH["last_ok_ts"]), 1) if SYSTEM_HEALTH.get("last_ok_ts") else None,
+                "last_error": SYSTEM_HEALTH.get("last_error", ""),
+                "home_node_age_sec": round(now_t - home_ts, 1) if home_ts > 0 else None,
+                "red_news": fetch_today_red_news(),
+            }
+            data = json.dumps(health_payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
             self.wfile.write(data)
         else:
@@ -2441,6 +2558,16 @@ class MentorRequestHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()
             self.wfile.write(data)
+        elif parsed.path == "/api/node_heartbeat":
+            SYSTEM_HEALTH["home_node_last_ping_ts"] = time.time()
+            SYSTEM_HEALTH["home_node_last_date"] = pd.Timestamp.now(tz="America/New_York").strftime("%Y-%m-%d")
+            SYSTEM_HEALTH["home_node_mode"] = str(body.get("mode") or "")
+            SYSTEM_HEALTH["home_node_paused_date"] = str(body.get("paused_date") or "")
+            data = json.dumps({"ok": True, "server_ts": round(time.time(), 1)}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.end_headers()
+            self.wfile.write(data)
         else:
             self.send_response(404)
             self.end_headers()
@@ -2492,8 +2619,78 @@ def _maybe_self_update_from_github(force: bool = False) -> dict:
         return {"ok": False, "status": "UPDATE_ERROR", "error": str(e)[:140]}
 
 
+def _run_worker_guards_tick(now_ny: pd.Timestamp, cfg: dict, red_news: dict) -> None:
+    """Handle daily Red-News heartbeat, FOMC 13:55 NY shield, 2-way Home watchdog, and Data-Blindness alerts."""
+    hm = now_ny.hour * 100 + now_ny.minute
+    date_ny = now_ny.strftime("%Y-%m-%d")
+    is_weekday = now_ny.weekday() < 5
+    if not is_weekday:
+        return
+
+    # 1) Pre-market Daily Heartbeat (09:15–09:29 NY) with USD Red-News schedule
+    if 915 <= hm < 930:
+        node_tag = "CLOUD" if IS_CLOUD_ENV else "HOME"
+        hb_key = f"HEARTBEAT_{date_ny}_{node_tag}"
+        if hb_key not in DISPATCHED_EVENTS:
+            DISPATCHED_EVENTS.add(hb_key)
+            _save_dispatched_events(DISPATCHED_EVENTS)
+            pause_note = " | ⏸️ ĐANG KHÓA NÉ TIN BÃO" if cfg.get("paused_date") == date_ny else " | 🟢 Sẵn sàng quét OR15 lúc 09:45 NY"
+            news_note = f"\n🔴 *TIN ĐỎ USD HÔM NAY:* `{red_news['summary']}`" if red_news.get("events") else "\n🟢 *Lịch Tin Đỏ USD hôm nay:* Sạch (không có tin High-Impact)"
+            _send_telegram_text(
+                cfg,
+                f"💓 *[PRE-MARKET HEARTBEAT {date_ny}]*\n"
+                f"Trạm `{'☁️ Cloud' if IS_CLOUD_ENV else '🏠 Nhà'}` đang online 100% (`{cfg.get('mode')}`{pause_note}).{news_note}",
+            )
+
+    # 2) FOMC 13:55–14:02 NY Hard Safety Guard
+    if red_news.get("has_fomc") and (1355 <= hm <= 1402):
+        fomc_key = f"FOMC_SHIELD_{date_ny}_{'CLOUD' if IS_CLOUD_ENV else 'HOME'}"
+        if fomc_key not in DISPATCHED_EVENTS:
+            DISPATCHED_EVENTS.add(fomc_key)
+            _save_dispatched_events(DISPATCHED_EVENTS)
+            _send_telegram_text(cfg, f"🔴 *[FOMC SHIELD 13:55 NY]* Sắp công bố lãi suất FOMC trong 5 phút! Hủy/đóng lệnh mở để tránh quét râu & luật News Topstep.")
+        if not IS_CLOUD_ENV:
+            run_exchange_eod_sweep(date_ny, reason="FOMC 14:00 NY", key_prefix="FOMC_SWEEP")
+
+    # 3) Exchange EOD Forced Safety Sweep (15:45–16:10 NY)
+    if 1545 <= hm <= 1610:
+        run_exchange_eod_sweep(date_ny)
+
+    # 4) Active NY session Data-Blindness alert + recovery + Cloud-to-Home Watchdog (09:30–15:45 NY)
+    if 930 <= hm <= 1545:
+        hour_bucket = hm // 100
+        err_cnt = int(SYSTEM_HEALTH.get("consecutive_errors", 0))
+        if err_cnt >= 4:
+            blind_key = f"DATA_BLIND_{date_ny}_{hour_bucket}_{'CLOUD' if IS_CLOUD_ENV else 'HOME'}"
+            if blind_key not in DISPATCHED_EVENTS:
+                DISPATCHED_EVENTS.add(blind_key)
+                _save_dispatched_events(DISPATCHED_EVENTS)
+                SYSTEM_HEALTH["data_blind_alerted"] = True
+                _send_telegram_text(
+                    cfg,
+                    f"🚨 *[CẢNH BÁO MÙ DATA]* Trạm `{'Cloud' if IS_CLOUD_ENV else 'Nhà'}` lỗi tải dữ liệu `{err_cnt}` nhịp liên tiếp!\n"
+                    f"Chi tiết: `{SYSTEM_HEALTH.get('last_error', 'unknown')}`",
+                )
+        elif SYSTEM_HEALTH.get("data_blind_alerted") and err_cnt == 0:
+            SYSTEM_HEALTH["data_blind_alerted"] = False
+            _send_telegram_text(cfg, "✅ *[KHÔI PHỤC DATA]* Nguồn nến MNQ/MES đã kết nối lại bình thường.")
+
+        if IS_CLOUD_ENV:
+            home_ts = float(SYSTEM_HEALTH.get("home_node_last_ping_ts") or 0.0)
+            if home_ts > 0 and SYSTEM_HEALTH.get("home_node_last_date") == date_ny and (time.time() - home_ts) > 720.0:
+                down_key = f"HOME_WATCHDOG_{date_ny}_{hour_bucket}"
+                if down_key not in DISPATCHED_EVENTS:
+                    DISPATCHED_EVENTS.add(down_key)
+                    _save_dispatched_events(DISPATCHED_EVENTS)
+                    _send_telegram_text(
+                        cfg,
+                        "⚠️ *[CẢNH BÁO TRẠM NHÀ OFFLINE]* Cloud không nhận được tín hiệu từ Chromebook quá 12 phút trong phiên Mỹ! Hãy kiểm tra Wi-Fi / nguồn điện trạm nhà.",
+                        force=True,
+                    )
+
+
 def _precision_clock_worker() -> None:
-    """Wall-clock second-synchronized scanner: fires at :01.5 after every 5m bar close & handles heartbeat + EOD sweep."""
+    """Wall-clock second-synchronized scanner: fires at :01.5 after every 5m bar close & handles heartbeat, Red News, Watchdog + EOD sweep."""
     cloud_url = os.environ.get("RENDER_EXTERNAL_URL") or "https://topstep-night-sniper-v34.onrender.com"
     last_update_check_ts = 0.0
     last_cloud_ping_ts = 0.0
@@ -2509,44 +2706,39 @@ def _precision_clock_worker() -> None:
             target_offset = 1.5
             wait_s = (target_offset - rem) if rem < target_offset else (15.0 - rem + target_offset)
             time.sleep(max(0.5, wait_s))
+            now_ny = pd.Timestamp.now(tz="America/New_York")
+            date_ny = now_ny.strftime("%Y-%m-%d")
         else:
             time.sleep(60.0)
             now_ny = pd.Timestamp.now(tz="America/New_York")
-            hm = now_ny.hour * 100 + now_ny.minute
             date_ny = now_ny.strftime("%Y-%m-%d")
-            is_weekday = now_ny.weekday() < 5
 
+        cfg = load_auto_exec_config()
+        red_news = fetch_today_red_news(date_ny)
         try:
-            # 1) Pre-market Daily Heartbeat (09:15–09:29 NY on weekdays -> 20:15/21:15 VN)
-            if is_weekday and (915 <= hm < 930):
-                node_tag = "CLOUD" if IS_CLOUD_ENV else "HOME"
-                hb_key = f"HEARTBEAT_{date_ny}_{node_tag}"
-                if hb_key not in DISPATCHED_EVENTS:
-                    DISPATCHED_EVENTS.add(hb_key)
-                    _save_dispatched_events(DISPATCHED_EVENTS)
-                    cfg = load_auto_exec_config()
-                    pause_note = " | ⏸️ ĐANG KHÓA NÉ TIN BÃO" if cfg.get("paused_date") == date_ny else " | 🟢 Sẵn sàng quét OR15 lúc 09:45 NY"
-                    _send_telegram_text(
-                        cfg,
-                        f"💓 *[PRE-MARKET HEARTBEAT {date_ny}]*\n"
-                        f"Trạm `{'☁️ Cloud' if IS_CLOUD_ENV else '🏠 Nhà'}` đang online 100% (`{cfg.get('mode')}`{pause_note}).",
-                    )
-
-            # 2) Exchange EOD Forced Safety Sweep (15:45–16:10 NY on weekdays)
-            if is_weekday and (1545 <= hm <= 1610):
-                run_exchange_eod_sweep(date_ny)
-
             snap = fetch_dual_live_and_journal(method_key="V34_SAFE", pair_mode="MNQ_MES")
             LIVE_CACHE["V34_SAFE_MNQ_MES"] = snap
             LIVE_CACHE_TS["V34_SAFE_MNQ_MES"] = time.time()
+            SYSTEM_HEALTH["consecutive_errors"] = 0
+            SYSTEM_HEALTH["last_ok_ts"] = time.time()
+            SYSTEM_HEALTH["last_error"] = ""
+        except Exception as e:
+            SYSTEM_HEALTH["consecutive_errors"] = int(SYSTEM_HEALTH.get("consecutive_errors", 0)) + 1
+            SYSTEM_HEALTH["last_error"] = str(e)[:160]
+
+        try:
+            _run_worker_guards_tick(now_ny, cfg, red_news)
             if not IS_CLOUD_ENV:
                 now_ts = time.time()
-                if (now_ts - last_cloud_ping_ts) >= 300.0:
+                if (now_ts - last_cloud_ping_ts) >= 180.0:
                     last_cloud_ping_ts = now_ts
                     try:
+                        hb_body = json.dumps({"node": "HOME", "mode": cfg.get("mode"), "paused_date": cfg.get("paused_date")}).encode("utf-8")
                         req = urllib.request.Request(
-                            f"{cloud_url}/api/ledger",
-                            headers={"User-Agent": "Mozilla/5.0 (compatible; TopstepNightSniperCloud/3.4)"},
+                            f"{cloud_url}/api/node_heartbeat",
+                            data=hb_body,
+                            headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0 (TopstepNightSniperHome/3.4)"},
+                            method="POST",
                         )
                         urllib.request.urlopen(req, timeout=10).read()
                     except Exception:

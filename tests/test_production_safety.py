@@ -388,6 +388,7 @@ class TestProductionSafety(_IsolatedStateMixin, unittest.TestCase):
         """Audit actual current live journal output against every Topstep 50K compliance rule."""
         snap = bot.fetch_dual_live_and_journal(method_key="V34_SAFE", pair_mode="MNQ_MES")
         self.assertIn("today_ny", snap)
+        self.assertIn("today_red_news", snap)
         journal = snap["journal"]
         self.assertGreater(len(journal), 0)
 
@@ -416,6 +417,100 @@ class TestProductionSafety(_IsolatedStateMixin, unittest.TestCase):
                 t1, t2 = ordered[0]["order"], ordered[1]["order"]
                 self.assertNotEqual(t1["state"], "CLOSED_SL", msg=f"{d_str} violated 1-Loss Stop")
                 self.assertGreater(pd.Timestamp(t2["fill_ts"]), pd.Timestamp(t1["exit_ts"]), msg=f"{d_str} violated No-Overlap")
+
+    def test_red_news_fomc_shield_and_data_blindness_watchdog(self) -> None:
+        orig_health = copy.deepcopy(bot.SYSTEM_HEALTH)
+        orig_news = copy.deepcopy(bot.NEWS_CALENDAR_CACHE)
+        try:
+            bot.NEWS_CALENDAR_CACHE = {
+                "ts": bot.time.time(),
+                "raw": [
+                    {"country": "USD", "impact": "High", "date": "2026-12-16T08:30:00-05:00", "title": "CPI m/m"},
+                    {"country": "USD", "impact": "High", "date": "2026-12-16T14:00:00-05:00", "title": "FOMC Statement"},
+                    {"country": "EUR", "impact": "High", "date": "2026-12-16T09:00:00-05:00", "title": "ECB Rate"},
+                ],
+            }
+            news = bot.fetch_today_red_news("2026-12-16")
+            self.assertTrue(news["ok"])
+            self.assertTrue(news["has_fomc"])
+            self.assertEqual(len(news["events"]), 2)
+
+            cfg = {"mode": "LOCAL_PROJECTX_API", "telegram_bot_token": "tok", "telegram_chat_id": "123"}
+            sent = []
+
+            def fake_tg(c, txt, force=False):
+                sent.append((txt, force))
+                return "HTTP_200"
+
+            with mock.patch.object(bot, "_send_telegram_text", side_effect=fake_tg), \
+                 mock.patch.object(bot, "run_exchange_eod_sweep", return_value="SWEPT_C0_P1") as m_sweep:
+                # 1) Pre-market heartbeat includes Red-News summary
+                bot._run_worker_guards_tick(pd.Timestamp("2026-12-16 09:20:00", tz="America/New_York"), cfg, news)
+                self.assertTrue(any("CPI m/m" in msg and "FOMC Statement" in msg for msg, _ in sent))
+
+                # 2) FOMC 13:55 NY shield alerts & sweeps open exchange orders/positions
+                bot._run_worker_guards_tick(pd.Timestamp("2026-12-16 13:55:00", tz="America/New_York"), cfg, news)
+                m_sweep.assert_called_once()
+                self.assertTrue(any("FOMC SHIELD" in msg for msg, _ in sent))
+
+                # 3) Data blindness (4 consecutive errors) fires alert -> recovery clears it
+                bot.SYSTEM_HEALTH["consecutive_errors"] = 4
+                bot.SYSTEM_HEALTH["last_error"] = "Yahoo timeout"
+                bot._run_worker_guards_tick(pd.Timestamp("2026-12-16 10:15:00", tz="America/New_York"), cfg, news)
+                self.assertTrue(bot.SYSTEM_HEALTH["data_blind_alerted"])
+                self.assertTrue(any("MÙ DATA" in msg for msg, _ in sent))
+
+                bot.SYSTEM_HEALTH["consecutive_errors"] = 0
+                bot._run_worker_guards_tick(pd.Timestamp("2026-12-16 10:16:00", tz="America/New_York"), cfg, news)
+                self.assertFalse(bot.SYSTEM_HEALTH["data_blind_alerted"])
+                self.assertTrue(any("KHÔI PHỤC DATA" in msg for msg, _ in sent))
+
+                # 4) Cloud Watchdog detects silent Home Chromebook > 12m during NY session
+                bot.IS_CLOUD_ENV = True
+                bot.SYSTEM_HEALTH["home_node_last_ping_ts"] = bot.time.time() - 800.0
+                bot.SYSTEM_HEALTH["home_node_last_date"] = "2026-12-16"
+                bot._run_worker_guards_tick(pd.Timestamp("2026-12-16 10:20:00", tz="America/New_York"), cfg, news)
+                self.assertTrue(any("TRẠM NHÀ OFFLINE" in msg and force for msg, force in sent))
+        finally:
+            bot.SYSTEM_HEALTH.clear()
+            bot.SYSTEM_HEALTH.update(orig_health)
+            bot.NEWS_CALENDAR_CACHE.clear()
+            bot.NEWS_CALENDAR_CACHE.update(orig_news)
+
+    def test_atomic_save_and_corrupt_basis_graft_rejected(self) -> None:
+        cfg = bot.save_auto_exec_config({"telegram_chat_id": "98765"})
+        self.assertEqual(cfg["telegram_chat_id"], "98765")
+        self.assertFalse(bot.EXEC_CONFIG_PATH.with_suffix(".json.tmp").exists())
+
+        # Corrupt >5% basis between NQ=F and ^NDX must NOT be grafted
+        idx_fut = pd.date_range(
+            pd.Timestamp.now(tz="America/New_York").normalize() + pd.Timedelta(hours=9, minutes=30),
+            periods=20, freq="5min", tz="America/New_York"
+        )
+        # Ensure warmup exists so prepare_session_dataframe succeeds cleanly
+        warmup = pd.date_range(idx_fut[0] - pd.Timedelta(days=5), periods=100, freq="5min", tz="America/New_York")
+        full_fut_idx = warmup.append(idx_fut)
+        df_fut = pd.DataFrame({
+            "open": 20000.0, "high": 20010.0, "low": 19990.0, "close": 20000.0, "volume": 5000.0
+        }, index=full_fut_idx)
+        df_cash_bad = pd.DataFrame({
+            "open": 10000.0, "high": 10010.0, "low": 9990.0, "close": 10000.0, "volume": 0.0
+        }, index=idx_fut.append(pd.date_range(idx_fut[-1] + pd.Timedelta(minutes=5), periods=2, freq="5min", tz="America/New_York")))
+
+        orig_raw = dict(bot.RAW_DF_CACHE)
+        orig_hist = dict(bot.HIST_DF_CACHE)
+        try:
+            bot.RAW_DF_CACHE.clear()
+            bot.HIST_DF_CACHE.clear()
+            with mock.patch.object(bot, "_dl_yf_bars", side_effect=[df_fut, df_fut.tail(25), df_cash_bad]):
+                out = bot._get_symbol_df("NQ=F")
+                # Basis was +10,000 (50% of 20k) -> rejected, so latest bar stays at idx_fut[-1]
+                self.assertEqual(out.index[-1], idx_fut[-1])
+        finally:
+            bot.RAW_DF_CACHE.clear()
+            bot.RAW_DF_CACHE.update(orig_raw)
+            bot.HIST_DF_CACHE.clear()
+            bot.HIST_DF_CACHE.update(orig_hist)
 
 
 if __name__ == "__main__":

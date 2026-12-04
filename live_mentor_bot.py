@@ -266,17 +266,38 @@ def run_exchange_eod_sweep(date_ny_str: str, reason: str = "EOD SWEEP 03:45 VN",
         return f"ERR: {str(e)[:80]}"
 
 
+FOMC_OFFICIAL_DATES = {
+    "2026-12-09", "2027-01-27", "2027-03-17", "2027-04-28",
+    "2027-06-09", "2027-07-28", "2027-09-15", "2027-10-27", "2027-11-17",
+}
+
+
 def fetch_today_red_news(date_ny_str: str | None = None) -> dict:
-    """Fetch USD High-Impact macro calendar (FOMC/CPI/PPI/NFP) from ForexFactory weekly JSON with 3h cache."""
+    """Fetch USD High-Impact macro calendar (FOMC/CPI/PPI/NFP) with 6h disk cache, 30m 429 backoff, and official FOMC dates."""
     target_date = date_ny_str or pd.Timestamp.now(tz="America/New_York").strftime("%Y-%m-%d")
     now = time.time()
+    cache_path = DATA_DIR / "ff_calendar_cache.json"
     raw_items = NEWS_CALENDAR_CACHE.get("raw") or []
-    feed_ok = bool(raw_items) and (now - float(NEWS_CALENDAR_CACHE.get("ts", 0.0))) < 10800.0
-    if not feed_ok:
+    cache_age = now - float(NEWS_CALENDAR_CACHE.get("ts", 0.0))
+
+    if not raw_items and cache_path.exists():
+        try:
+            disk_obj = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(disk_obj, dict) and isinstance(disk_obj.get("raw"), list) and (now - float(disk_obj.get("ts", 0.0))) < 21600.0:
+                raw_items = disk_obj["raw"]
+                NEWS_CALENDAR_CACHE["raw"] = raw_items
+                NEWS_CALENDAR_CACHE["ts"] = float(disk_obj["ts"])
+                cache_age = now - float(disk_obj["ts"])
+        except Exception:
+            pass
+
+    feed_ok = bool(raw_items) and cache_age < 21600.0
+    in_err_backoff = (now - float(NEWS_CALENDAR_CACHE.get("last_err_ts", 0.0))) < 1800.0
+    if not feed_ok and not in_err_backoff:
         try:
             req = urllib.request.Request(
                 "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
-                headers={"User-Agent": "Mozilla/5.0 (TopstepNightSniper/3.4)"},
+                headers={"User-Agent": "Mozilla/5.0"},
             )
             with urllib.request.urlopen(req, timeout=4) as resp:
                 parsed = json.loads(resp.read().decode("utf-8"))
@@ -284,12 +305,18 @@ def fetch_today_red_news(date_ny_str: str | None = None) -> dict:
                     raw_items = parsed
                     NEWS_CALENDAR_CACHE["raw"] = raw_items
                     NEWS_CALENDAR_CACHE["ts"] = now
+                    NEWS_CALENDAR_CACHE["last_err_ts"] = 0.0
                     feed_ok = True
+                    try:
+                        _atomic_write_text(cache_path, json.dumps({"ts": now, "raw": raw_items}))
+                    except Exception:
+                        pass
         except Exception:
+            NEWS_CALENDAR_CACHE["last_err_ts"] = now
             feed_ok = bool(raw_items)
 
     events: list[dict] = []
-    has_fomc = False
+    has_fomc = target_date in FOMC_OFFICIAL_DATES
     for ev in raw_items:
         if ev.get("country") != "USD" or ev.get("impact") != "High":
             continue
@@ -311,11 +338,19 @@ def fetch_today_red_news(date_ny_str: str | None = None) -> dict:
             has_fomc = True
         events.append({"time_ny": t_ny, "time_vn": t_vn, "title": title})
 
+    if target_date in FOMC_OFFICIAL_DATES and not any("fomc" in e["title"].lower() or "federal funds rate" in e["title"].lower() for e in events):
+        ts_fomc_ny = pd.Timestamp(f"{target_date} 14:00:00", tz="America/New_York")
+        events.append({
+            "time_ny": "14:00",
+            "time_vn": ts_fomc_ny.tz_convert("Asia/Ho_Chi_Minh").strftime("%H:%M"),
+            "title": "FOMC Rate Decision (Official Fed)",
+        })
+
     summary = ", ".join(f"{e['time_vn']} VN {e['title']}" for e in events[:3])
     if len(events) > 3:
         summary += f" (+{len(events) - 3} tin)"
     return {
-        "ok": feed_ok,
+        "ok": feed_ok or has_fomc,
         "date_ny": target_date,
         "events": events,
         "has_fomc": has_fomc,

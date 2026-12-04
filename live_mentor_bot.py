@@ -1141,81 +1141,446 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Topstep 50K Night Sniper v3.4 — Thực Chiến Chuẩn Quỹ (MNQ + MES)</title>
+<title>Topstep 50K Night Sniper v3.4 — MNQ + MES</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet">
 <style>
-  :root { --bg: #060a12; --card: #0f172a; --card2: #090e1a; --border: #1e293b; --text: #f8fafc; --muted: #94a3b8; --green: #22c55e; --red: #ef4444; --blue: #38bdf8; --gold: #facc15; --purple: #a855f7; }
-  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
-  body { background: var(--bg); color: var(--text); padding: 12px; }
+  :root {
+    --bg: #070b12;
+    --surface: #0e1420;
+    --surface-2: #121a29;
+    --surface-3: #090d16;
+    --border: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(148, 163, 184, 0.25);
+    --text: #f1f5f9;
+    --text-soft: #cbd5e1;
+    --muted: #94a3b8;
+    --dim: #64748b;
+    --green: #10b981;
+    --green-soft: rgba(16, 185, 129, 0.12);
+    --green-border: rgba(16, 185, 129, 0.28);
+    --red: #f43f5e;
+    --red-soft: rgba(244, 63, 94, 0.12);
+    --blue: #38bdf8;
+    --blue-soft: rgba(56, 189, 248, 0.12);
+    --blue-border: rgba(56, 189, 248, 0.28);
+    --gold: #f59e0b;
+    --gold-soft: rgba(245, 158, 11, 0.12);
+    --gold-border: rgba(245, 158, 11, 0.28);
+    --purple: #a78bfa;
+    --purple-soft: rgba(167, 139, 250, 0.12);
+    --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+    --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: var(--sans); }
+  body {
+    background: var(--bg);
+    background-image:
+      radial-gradient(ellipse 80% 45% at 50% -12%, rgba(56, 189, 248, 0.10), transparent),
+      radial-gradient(ellipse 50% 35% at 95% 5%, rgba(16, 185, 129, 0.06), transparent);
+    color: var(--text);
+    padding: 16px 20px 32px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+  }
+  .app-shell { max-width: 1580px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
 
-  .top-bar { background: linear-gradient(90deg, #0f172a, #172554); border: 1px solid #334155; padding: 11px 16px; border-radius: 10px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
-  .brand { display: flex; align-items: center; gap: 10px; }
-  .pulse-dot { width: 11px; height: 11px; border-radius: 50%; background: var(--green); box-shadow: 0 0 10px var(--green); animation: pulse 1.4s infinite; }
-  @keyframes pulse { 0% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(1.25); } 100% { opacity: 1; transform: scale(1); } }
-  .brand h1 { font-size: 16px; color: #fff; font-weight: 800; }
-  .clock-pill { background: #060a12; border: 1px solid #38bdf8; padding: 6px 12px; border-radius: 7px; font-family: monospace; font-size: 12.5px; color: #fef08a; font-weight: 700; }
+  /* Scrollbar */
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.22); border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.38); }
 
-  /* Strategy Method & Market Control Bar */
-  .control-bar { background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 10px 14px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+  /* Header */
+  .top-bar {
+    background: linear-gradient(135deg, rgba(17, 25, 40, 0.96), rgba(12, 19, 33, 0.92));
+    border: 1px solid var(--border);
+    box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+    padding: 14px 18px;
+    border-radius: 14px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .pulse-dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.18), 0 0 12px var(--green);
+    animation: pulse 2s infinite;
+    flex-shrink: 0;
+  }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.55; transform: scale(1.18); }
+  }
+  .brand h1 { font-size: 16px; color: #fff; font-weight: 700; letter-spacing: -0.015em; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .ver-chip {
+    font-family: var(--mono); font-size: 11px; font-weight: 600;
+    background: var(--blue-soft); color: var(--blue); border: 1px solid var(--blue-border);
+    padding: 2px 8px; border-radius: 99px;
+  }
+  .brand-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .clock-pill {
+    background: var(--surface-3);
+    border: 1px solid var(--border-strong);
+    padding: 8px 14px;
+    border-radius: 10px;
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 12px;
+    color: #e2e8f0;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+
+  /* Locked Strategy Strip */
+  .control-bar {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
   .ctrl-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .ctrl-label { font-size: 12px; font-weight: 800; color: var(--gold); text-transform: uppercase; }
-  select.ctrl-select { background: #060a12; color: #fff; border: 1px solid #38bdf8; padding: 7px 11px; border-radius: 7px; font-size: 13px; font-weight: 700; cursor: pointer; }
-  .method-desc-bar { width: 100%; font-size: 12.5px; color: #cbd5e1; background: #090e1a; padding: 7px 11px; border-radius: 6px; border-left: 3px solid var(--gold); }
+  .ctrl-label { font-size: 11.5px; font-weight: 600; color: var(--muted); letter-spacing: 0.02em; text-transform: uppercase; margin-right: 4px; }
+  .rule-chip {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 5px 11px; border-radius: 99px;
+    font-size: 12px; font-weight: 600;
+  }
+  .rule-chip.safe { background: var(--green-soft); color: #34d399; border: 1px solid var(--green-border); }
+  .rule-chip.pair { background: var(--blue-soft); color: #7dd3fc; border: 1px solid var(--blue-border); }
+  .method-desc-bar {
+    width: 100%;
+    font-size: 12.5px;
+    color: var(--text-soft);
+    background: var(--surface-3);
+    padding: 9px 13px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--blue);
+  }
 
-  .nav-tabs { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
-  .tab-group { display: flex; gap: 8px; flex-wrap: wrap; }
-  .tab-btn { background: #0f172a; color: var(--muted); border: 1px solid #334155; padding: 9px 16px; border-radius: 8px; cursor: pointer; font-size: 13.5px; font-weight: 800; transition: 0.15s; }
-  .tab-btn.active { background: #0284c7; color: #fff; border-color: #38bdf8; box-shadow: 0 0 12px rgba(56,189,248,0.3); }
-  .glossary-btn { background: #1e1b4b; color: #e9d5ff; border: 1px solid #a855f7; padding: 8px 13px; border-radius: 8px; cursor: pointer; font-size: 12.5px; font-weight: 700; }
+  /* Navigation Tabs */
+  .nav-tabs { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+  .tab-group {
+    display: inline-flex; gap: 4px; flex-wrap: wrap;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    padding: 4px;
+    border-radius: 11px;
+  }
+  .tab-btn {
+    background: transparent;
+    color: var(--muted);
+    border: 1px solid transparent;
+    padding: 8px 14px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 13px;
+    font-weight: 600;
+    transition: all 0.16s ease;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .tab-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.04); }
+  .tab-btn.active {
+    background: linear-gradient(180deg, #0ea5e9, #0284c7);
+    color: #fff;
+    border-color: rgba(125, 211, 252, 0.45);
+    box-shadow: 0 4px 14px rgba(2, 132, 199, 0.35);
+  }
+  .nav-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btn-ghost {
+    background: var(--surface);
+    color: var(--text-soft);
+    border: 1px solid var(--border-strong);
+    padding: 8px 13px;
+    border-radius: 9px;
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 600;
+    transition: all 0.15s ease;
+  }
+  .btn-ghost:hover { background: var(--surface-2); border-color: var(--blue-border); color: #fff; }
+  .glossary-btn {
+    background: var(--purple-soft);
+    color: #ddd6fe;
+    border: 1px solid rgba(167, 139, 250, 0.32);
+    padding: 8px 13px;
+    border-radius: 9px;
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 600;
+    transition: all 0.15s ease;
+  }
+  .glossary-btn:hover { background: rgba(167, 139, 250, 0.2); }
 
-  .glossary-box { display: none; background: #111827; border: 1px solid #a855f7; border-radius: 10px; padding: 14px; margin-bottom: 12px; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
-  .g-item { background: #090e1a; padding: 10px 12px; border-radius: 8px; border-left: 3px solid var(--purple); font-size: 12.5px; line-height: 1.45; }
-  .g-item b { color: var(--gold); display: block; margin-bottom: 3px; font-size: 13px; }
+  /* Action Buttons (Tab 3 & Controls) */
+  .btn-action {
+    border: 1px solid transparent;
+    padding: 8px 14px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: #fff;
+    transition: all 0.15s ease;
+    display: inline-flex; align-items: center; gap: 6px;
+  }
+  .btn-action:hover { filter: brightness(1.1); transform: translateY(-1px); }
+  .btn-green { background: #059669; border-color: rgba(52, 211, 153, 0.4); }
+  .btn-purple { background: #6d28d9; border-color: rgba(167, 139, 250, 0.4); }
+  .btn-blue { background: #0284c7; border-color: rgba(56, 189, 248, 0.4); }
+  .btn-amber { background: #b45309; border-color: rgba(245, 158, 11, 0.45); }
+  .btn-teal { background: #0f766e; border-color: rgba(45, 212, 191, 0.4); }
+  .btn-slate { background: #1e293b; border-color: var(--border-strong); color: var(--text-soft); }
+  .btn-copy-xs {
+    background: rgba(56, 189, 248, 0.14);
+    color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    padding: 2px 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    margin-left: 6px;
+  }
+  .btn-copy-xs:hover { background: rgba(56, 189, 248, 0.25); color: #fff; }
 
-  .acct-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 10px; margin-bottom: 12px; }
-  .acct-card { background: var(--card); border: 1px solid var(--border); padding: 10px 14px; border-radius: 9px; }
-  .acct-card .lbl { font-size: 11.5px; color: var(--muted); }
-  .acct-card .val { font-size: 17px; font-weight: 800; margin-top: 3px; font-family: monospace; }
+  /* Glossary Drawer */
+  .glossary-box {
+    display: none;
+    background: var(--surface);
+    border: 1px solid rgba(167, 139, 250, 0.32);
+    border-radius: 12px;
+    padding: 14px;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 10px;
+  }
+  .g-item {
+    background: var(--surface-3);
+    padding: 11px 13px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--purple);
+    font-size: 12.5px;
+    color: var(--text-soft);
+    line-height: 1.5;
+  }
+  .g-item b { color: #f8fafc; display: block; margin-bottom: 4px; font-size: 13px; }
 
-  .dual-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-  @media (max-width: 1100px) { .dual-grid { grid-template-columns: 1fr; } }
-  .sym-panel { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 13px; display: flex; flex-direction: column; gap: 10px; }
-  .sym-header { display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #1e293b; padding-bottom: 8px; flex-wrap: wrap; gap: 6px; }
-  .sym-title { font-size: 15px; font-weight: 800; color: var(--blue); }
-  .sym-price-badge { font-family: monospace; font-size: 15px; font-weight: 800; background: #060a12; padding: 4px 10px; border-radius: 6px; border: 1px solid #334155; }
-  canvas.sym-canvas { width: 100%; height: 350px; display: block; background: #050811; border-radius: 8px; border: 1px solid #1e293b; }
+  /* Account Summary Strip */
+  .acct-strip { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 900px) { .acct-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 520px) { .acct-strip { grid-template-columns: 1fr; } }
+  .acct-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    padding: 13px 16px;
+    border-radius: 12px;
+    position: relative;
+    overflow: hidden;
+  }
+  .acct-card::before {
+    content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px;
+    background: linear-gradient(90deg, rgba(56, 189, 248, 0.55), rgba(16, 185, 129, 0.35), transparent);
+  }
+  .acct-card .lbl { font-size: 11.5px; font-weight: 600; color: var(--muted); }
+  .acct-card .val {
+    font-size: 19px; font-weight: 700; margin-top: 5px;
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+    letter-spacing: -0.02em;
+  }
 
-  .headline-banner { background: #090e1a; border-left: 4px solid var(--gold); padding: 9px 12px; border-radius: 7px; font-size: 13.5px; font-weight: 700; color: #fef08a; }
-  .steps-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  /* Panels & Charts */
+  .dual-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  @media (max-width: 1120px) { .dual-grid { grid-template-columns: 1fr; } }
+  .sym-panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+  }
+  .sym-header {
+    display: flex; justify-content: space-between; align-items: center;
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 10px;
+    flex-wrap: wrap; gap: 8px;
+  }
+  .sym-title { font-size: 14.5px; font-weight: 700; color: #f8fafc; letter-spacing: -0.01em; }
+  .sym-price-badge {
+    font-family: var(--mono); font-variant-numeric: tabular-nums;
+    font-size: 12.5px; font-weight: 600; color: #e2e8f0;
+    background: var(--surface-3);
+    padding: 5px 11px; border-radius: 8px; border: 1px solid var(--border-strong);
+  }
+  canvas.sym-canvas {
+    width: 100%; height: 350px; display: block;
+    background: #090e18; border-radius: 10px; border: 1px solid var(--border);
+  }
+
+  .headline-banner {
+    background: rgba(56, 189, 248, 0.07);
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    border-left: 3px solid var(--blue);
+    padding: 9px 13px;
+    border-radius: 9px;
+    font-size: 13px;
+    font-weight: 600;
+    color: #e0f2fe;
+  }
+  .steps-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 9px; }
   @media (max-width: 600px) { .steps-grid { grid-template-columns: 1fr; } }
-  .step-card { background: #090e1a; border: 1px solid #1e293b; border-radius: 8px; padding: 9px 11px; font-size: 12.5px; line-height: 1.45; }
-  .step-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; font-weight: 800; font-size: 12px; color: var(--blue); }
-  .pill-ok { background: rgba(34,197,94,0.18); color: #4ade80; padding: 2px 7px; border-radius: 4px; font-size: 11px; }
-  .pill-wait { background: rgba(245,158,11,0.18); color: #fbbf24; padding: 2px 7px; border-radius: 4px; font-size: 11px; }
+  .step-card {
+    background: var(--surface-3);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    font-size: 12.5px;
+    color: var(--text-soft);
+    line-height: 1.5;
+  }
+  .step-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 5px; font-weight: 700; font-size: 11.5px; color: var(--blue); gap: 6px; }
+  .pill-ok {
+    background: var(--green-soft); color: #34d399; border: 1px solid var(--green-border);
+    padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; white-space: nowrap;
+  }
+  .pill-wait {
+    background: var(--gold-soft); color: #fbbf24; border: 1px solid var(--gold-border);
+    padding: 2px 8px; border-radius: 99px; font-size: 11px; font-weight: 600; white-space: nowrap;
+  }
 
-  .timeline-box { background: #090e1a; border: 1px solid #1e293b; border-radius: 8px; padding: 9px 11px; display: flex; flex-direction: column; gap: 6px; font-size: 12.5px; }
-  .tl-row { display: flex; gap: 8px; align-items: flex-start; line-height: 1.4; }
-  .tl-tag { font-size: 10.5px; font-weight: 800; padding: 2px 6px; border-radius: 4px; white-space: nowrap; color: #000; }
+  .timeline-box {
+    background: var(--surface-3);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    font-size: 12.5px;
+    color: var(--text-soft);
+  }
+  .tl-row { display: flex; gap: 9px; align-items: flex-start; line-height: 1.45; }
+  .tl-tag {
+    font-family: var(--mono); font-size: 10.5px; font-weight: 700;
+    padding: 2px 7px; border-radius: 5px; white-space: nowrap; color: #050811;
+    margin-top: 1px;
+  }
 
-  .journal-layout { display: none; grid-template-columns: 440px 1fr; gap: 12px; }
-  @media (max-width: 1000px) { .journal-layout { grid-template-columns: 1fr; } }
-  .j-list-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 13px; max-height: 740px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
-  .j-item { background: #090e1a; border: 1px solid #1e293b; border-radius: 8px; padding: 10px 12px; cursor: pointer; transition: 0.15s; }
-  .j-item:hover, .j-item.active { border-color: var(--blue); background: #0f1f38; }
-  .j-detail-card { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; }
-  canvas.detail-canvas { width: 100%; height: 390px; display: block; background: #050811; border-radius: 8px; border: 1px solid #1e293b; }
-  .detail-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 8px; }
-  .dm-box { background: #090e1a; padding: 8px 10px; border-radius: 7px; border: 1px solid #1e293b; font-size: 12px; }
-  .dm-box b { display: block; font-size: 14.5px; margin-top: 2px; font-family: monospace; }
+  /* Tab 2 Journal */
+  .journal-layout { display: none; grid-template-columns: 420px minmax(0, 1fr); gap: 14px; }
+  @media (max-width: 1020px) { .journal-layout { grid-template-columns: 1fr; } }
+  .j-list-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 14px;
+    max-height: 760px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .j-item {
+    background: var(--surface-3);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 11px 13px;
+    cursor: pointer;
+    transition: all 0.14s ease;
+  }
+  .j-item:hover { border-color: var(--border-strong); background: var(--surface-2); }
+  .j-item.active { border-color: var(--blue); background: rgba(56, 189, 248, 0.08); box-shadow: inset 3px 0 0 var(--blue); }
+  .j-detail-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+  }
+  canvas.detail-canvas {
+    width: 100%; height: 390px; display: block;
+    background: #090e18; border-radius: 10px; border: 1px solid var(--border);
+  }
+  .detail-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 9px; }
+  .dm-box {
+    background: var(--surface-3);
+    padding: 10px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--border);
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .dm-box b { display: block; font-size: 14.5px; margin-top: 3px; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  /* Tab 3 Auto Execution */
+  .auto-layout { display: none; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  @media (max-width: 1020px) { .auto-layout { grid-template-columns: 1fr; } }
+  .form-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  @media (max-width: 600px) { .form-grid-2 { grid-template-columns: 1fr; } }
+  .form-lbl { display: block; font-size: 11.5px; font-weight: 600; color: var(--muted); margin-bottom: 5px; }
+  .form-input, .form-select {
+    width: 100%;
+    background: var(--surface-3);
+    color: var(--text);
+    border: 1px solid var(--border-strong);
+    padding: 9px 11px;
+    border-radius: 8px;
+    font-size: 13px;
+    outline: none;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  .form-input:focus, .form-select:focus {
+    border-color: var(--blue);
+    box-shadow: 0 0 0 3px rgba(56, 189, 248, 0.15);
+  }
+  .callout-box {
+    font-size: 12.5px; color: var(--text-soft); line-height: 1.55;
+    background: var(--surface-3); padding: 11px 13px; border-radius: 10px;
+    border: 1px solid var(--border);
+  }
+  .callout-box.green { border-left: 3px solid var(--green); }
+  .callout-box.red { border-left: 3px solid var(--red); }
+  .ticket-box {
+    background: var(--surface-3);
+    border: 1px solid var(--border-strong);
+    border-radius: 10px;
+    padding: 12px 14px;
+    font-family: var(--mono);
+    font-size: 12.5px;
+    color: #fde68a;
+    line-height: 1.65;
+  }
+  @media (max-width: 640px) {
+    body { padding: 10px; }
+    canvas.sym-canvas { height: 290px; }
+    canvas.detail-canvas { height: 310px; }
+  }
 </style>
 </head>
 <body>
+<div class="app-shell">
 
   <div class="top-bar">
     <div class="brand">
       <div class="pulse-dot"></div>
       <div>
-        <h1>TRẠM BOT TOPSTEP 50K CHUẨN THỰC CHIẾN — NIGHT SNIPER v3.4 (MNQ + MES)</h1>
-        <div style="font-size:11.5px; color:#cbd5e1; margin-top:2px;">Quét nến đóng cửa chuẩn từng giây (:01.5s) • Giá làm tròn chuẩn Tick 0.25 CME • Khóa SL -$200 • Đóng hết trước 03:45 VN</div>
+        <h1>Topstep 50K Night Sniper <span class="ver-chip">v3.4 • MNQ + MES</span></h1>
+        <div class="brand-sub">Quét nến 5m từng giây (:01.5s) • Làm tròn chuẩn Tick 0.25 CME • Khóa SL -$200 • Đóng hết trước 03:45 VN</div>
       </div>
     </div>
     <div class="clock-pill" id="liveWallClock">Đang đồng bộ đồng hồ sàn CME...</div>
@@ -1224,64 +1589,60 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <!-- LOCKED GOLD-STANDARD CONFIGURATION BANNER -->
   <div class="control-bar">
     <div class="ctrl-group">
-      <span class="ctrl-label">🔒 Cấu Hình Đã Khóa Chuẩn Thi Quỹ Topstep 50K:</span>
+      <span class="ctrl-label">Cấu hình thi quỹ đã khóa</span>
       <input type="hidden" id="methodSelect" value="V34_SAFE">
       <input type="hidden" id="pairSelect" value="MNQ_MES">
-      <span style="background:#064e3b; color:#4ade80; border:1px solid #22c55e; padding:6px 12px; border-radius:7px; font-size:13px; font-weight:800;">
-        🛡️ Night Sniper v3.4 Chuẩn An Toàn (Khóa SL Tối Đa -$200/Lệnh • Trần 6 Micro • No-Overlap • 1-Loss Stop)
-      </span>
-      <span style="background:#172554; color:#38bdf8; border:1px solid #38bdf8; padding:6px 12px; border-radius:7px; font-size:13px; font-weight:800;">
-        🔥 Cặp Song Sát Duy Nhất: MNQ (NAS100) + MES (US500)
-      </span>
+      <span class="rule-chip safe">Night Sniper v3.4 Safe • SL Tối đa -$200 • Trần 6 Micro • No-Overlap • 1-Loss Stop</span>
+      <span class="rule-chip pair">Cặp chiến lược: MNQ (NAS100) + MES (US500)</span>
     </div>
     <div class="method-desc-bar" id="methodDescText">
-      💡 <b>Quy tắc thực chiến đã khóa cứng:</b> Quét song song cả <b>MNQ (NAS100)</b> và <b>MES (US500)</b> trong khung 21:45 – 01:30 VN (09:45 – 13:30 NY, né tin FOMC 14:00 NY), nhưng <b>tại 1 thời điểm chỉ vào tối đa 1 lệnh duy nhất (No-Overlap — ưu tiên MNQ)</b>, khóa cứng rủi ro tối đa <b>-$200/lệnh (Trần 6 Micro)</b>, tự kéo SL về Hòa vốn ở +1.3R, chốt lời ở +2.0R, và thua 1 lệnh là khóa nghỉ hết đêm (1-Loss Stop).
+      <b>Quy tắc thực chiến:</b> Quét song song <b>MNQ (NAS100)</b> và <b>MES (US500)</b> trong khung <b>21:45 – 01:30 VN</b> (09:45 – 13:30 NY, né FOMC 14:00 NY), tại 1 thời điểm chỉ vào tối đa 1 lệnh (No-Overlap — ưu tiên MNQ), SL tối đa -$200/lệnh, kéo Hòa vốn ở +1.3R, chốt lời +2.0R, thua 1 lệnh nghỉ hết đêm.
     </div>
   </div>
 
   <!-- Navigation Tabs & Beginner Glossary Toggle -->
   <div class="nav-tabs">
     <div class="tab-group">
-      <button class="tab-btn active" id="tabBtnLive" onclick="switchTab('LIVE')">📡 TAB 1: 2 BIỂU ĐỒ LIVE SONG SONG & GIẢI THÍCH 4 BƯỚC</button>
-      <button class="tab-btn" id="tabBtnJournal" onclick="switchTab('JOURNAL')">📜 TAB 2: NHẬT KÝ TỪ 08/10 & MỔ XẺ CHI TIẾT TỪNG LỆNH (<span id="journalCountBadge">0</span>)</button>
-      <button class="tab-btn" id="tabBtnAuto" onclick="switchTab('AUTO')" style="border-color:#22c55e; color:#4ade80;">⚡ TAB 3: TỰ ĐỘNG MÚC LỆNH TOPSTEPX & TELEGRAM</button>
+      <button class="tab-btn active" id="tabBtnLive" onclick="switchTab('LIVE')">Biểu Đồ Live (MNQ + MES)</button>
+      <button class="tab-btn" id="tabBtnJournal" onclick="switchTab('JOURNAL')">Nhật Ký Lệnh (<span id="journalCountBadge">0</span>)</button>
+      <button class="tab-btn" id="tabBtnAuto" onclick="switchTab('AUTO')">Tự Động &amp; Telegram</button>
     </div>
-    <div style="display:flex; gap:8px;">
-      <button class="glossary-btn" onclick="toggleGlossary()">💡 Giải Thích Thuật Ngữ Cho Người Mới (30s đọc hiểu ngay)</button>
-      <button class="tab-btn" style="background:#059669; color:#fff; border-color:#34d399; padding:8px 13px;" onclick="refreshAll()">🔄 Cập Nhật Ngay</button>
+    <div class="nav-actions">
+      <button class="glossary-btn" onclick="toggleGlossary()">Giải thích thuật ngữ (30s)</button>
+      <button class="btn-ghost" onclick="refreshAll()">Cập nhật ngay</button>
     </div>
   </div>
 
   <!-- Beginner Glossary Drawer -->
   <div class="glossary-box" id="glossaryDrawer">
     <div class="g-item">
-      <b>1. Cặp Song Sát MNQ (NAS100) & MES (US500) là gì?</b>
-      • <b>MNQ (NAS100)</b>: Chỉ số 100 công ty công nghệ Mỹ ($2/điểm/Micro).<br>
-      • <b>MES (US500)</b>: Chỉ số 500 công ty lớn nhất Mỹ ($5/điểm/Micro).<br>
-      • Quét song song cả 2 mã nhưng <b>tại 1 thời điểm chỉ giữ tối đa 1 lệnh (No-Overlap)</b>.
+      <b>1. Cặp MNQ (NAS100) &amp; MES (US500) là gì?</b>
+      • <b>MNQ (NAS100)</b>: 100 công ty công nghệ Mỹ ($2/điểm/Micro).<br>
+      • <b>MES (US500)</b>: 500 công ty lớn nhất Mỹ ($5/điểm/Micro).<br>
+      • Quét song song 2 mã nhưng <b>tại 1 thời điểm chỉ giữ tối đa 1 lệnh</b>.
     </div>
     <div class="g-item">
-      <b>2. Vùng mở cửa OR15 (21:30 - 21:45 VN) là gì?</b>
-      Là Đỉnh cao nhất (vạch xanh) và Đáy thấp nhất (vạch đỏ) trong 15 phút đầu tiên khi chứng khoán Mỹ mở cửa. Giá còn nằm kẹt ở giữa là vùng nhiễu -> <b>Ngồi im không đánh!</b>
+      <b>2. Vùng mở cửa OR15 (21:30 – 21:45 VN) là gì?</b>
+      Đỉnh cao nhất (vạch xanh) và Đáy thấp nhất (vạch đỏ) trong 15 phút đầu phiên Mỹ. Giá nằm kẹt bên trong là vùng nhiễu -> <b>Ngồi im không đánh!</b>
     </div>
     <div class="g-item">
-      <b>3. Đường VWAP (Màu tím) & EMA là gì?</b>
-      Là mức giá trung bình có tính khối lượng của các quỹ lớn trong ngày. Giá nằm <b>trên đường tím VWAP + EMA hướng lên</b> nghĩa là phe Mua đang làm chủ -> Chỉ tìm kèo Mua (Long).
+      <b>3. Đường VWAP (Tím) &amp; EMA là gì?</b>
+      Mức giá trung bình theo khối lượng của quỹ lớn trong ngày. Giá <b>trên VWAP + EMA dốc lên</b> -> Phe Mua làm chủ -> Chỉ canh Long.
     </div>
     <div class="g-item">
-      <b>4. Hộp vàng FVG & Lệnh chờ Limit là gì?</b>
-      Khi giá tăng/giảm quá mạnh sẽ để lại một khoảng trống trên biểu đồ gọi là <b>Hộp FVG</b>. Bot không bao giờ mua đuổi ở đỉnh, mà đặt sẵn lệnh chờ (<b>Limit</b>) ở mép hộp vàng đợi giá hồi về đón!
+      <b>4. Hộp vàng FVG &amp; Lệnh chờ Limit là gì?</b>
+      Khoảng trống mất cân bằng khi giá bứt tốc. Bot không mua đuổi mà đặt sẵn lệnh chờ (<b>Limit</b>) ở mép hộp vàng đợi giá hồi về đón.
     </div>
     <div class="g-item">
-      <b>5. Khóa SL -$200, Khiên Hòa Vốn (+1.3R) & Chốt lời (+2R)</b>
-      Mỗi lệnh khóa cứng rủi ro tối đa <b>-$200 (-1R)</b>. Khi giá đi được 2/3 quãng đường (<b>+1.3R</b>), bot tự kéo điểm Cắt lỗ về bằng giá vào lệnh -> Từ lúc đó lệnh <b>bất tử, không thể thua!</b>
+      <b>5. Khóa SL -$200, Khiên Hòa Vốn (+1.3R) &amp; TP (+2R)</b>
+      Mỗi lệnh khóa cứng rủi ro tối đa <b>-$200 (-1R)</b>. Giá chạy đạt <b>+1.3R</b>, bot kéo SL về điểm vào -> Lệnh từ đó bất tử!
     </div>
   </div>
 
   <!-- Top Account Summary Strip (Campaign Performance from 2026-10-08 under Topstep 50K Rules) -->
   <div class="acct-strip">
     <div class="acct-card"><div class="lbl">Số Dư Topstep 50K (Từ 08/10)</div><div class="val" id="stBal" style="color:var(--green);">$50,000</div></div>
-    <div class="acct-card"><div class="lbl">Lãi Ròng Chiến Dịch / Mục Tiêu +$3,000</div><div class="val" id="stProg">$0 / $3,000</div></div>
+    <div class="acct-card"><div class="lbl">Lãi Ròng / Mục Tiêu +$3,000</div><div class="val" id="stProg">$0 / $3,000</div></div>
     <div class="acct-card"><div class="lbl">Đệm An Toàn EOD MLL (Khóa $50K)</div><div class="val" id="stDd" style="color:var(--blue);">$2,000 còn lại</div></div>
     <div class="acct-card"><div class="lbl">Tổng Kết Lệnh (Từ 08/10)</div><div class="val" id="stWL">0 Thắng - 0 Hòa - 0 Thua</div></div>
   </div>
@@ -1291,7 +1652,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <!-- LEFT CHART -->
     <div class="sym-panel">
       <div class="sym-header">
-        <span class="sym-title" id="leftTitle">📈 BIỂU ĐỒ 1: MNQ (NAS100)</span>
+        <span class="sym-title" id="leftTitle">MNQ (NAS100)</span>
         <span class="sym-price-badge" id="leftPriceBadge">--</span>
       </div>
       <div class="headline-banner" id="leftHeadline">Đang tải dữ liệu...</div>
@@ -1303,7 +1664,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <!-- RIGHT CHART -->
     <div class="sym-panel">
       <div class="sym-header">
-        <span class="sym-title" id="rightTitle">📊 BIỂU ĐỒ 2: MES (US500)</span>
+        <span class="sym-title" id="rightTitle">MES (US500)</span>
         <span class="sym-price-badge" id="rightPriceBadge">--</span>
       </div>
       <div class="headline-banner" id="rightHeadline">Đang tải dữ liệu...</div>
@@ -1316,21 +1677,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <!-- ==================== TAB 2: DEDICATED 30-DAY TRADE JOURNAL & DETAIL INSPECTOR ==================== -->
   <div class="journal-layout" id="journalTabView">
     <div class="j-list-card">
-      <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:8px;">
-        <h3 style="font-size:14px; color:var(--gold);">📜 NHẬT KÝ LỆNH TỪ 08/10</h3>
-        <select id="journalFilterSym" onchange="updateStatsAndJournal()" style="background:#1e293b; color:#fff; border:1px solid #334155; padding:4px 8px; border-radius:6px; font-size:12px;">
-          <option value="TOPSTEP">Cặp Song Sát Topstep (MNQ + MES)</option>
+      <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border); padding-bottom:10px; gap:8px;">
+        <h3 style="font-size:14px; font-weight:700; color:#f8fafc;">Nhật Ký Lệnh (Từ 08/10)</h3>
+        <select id="journalFilterSym" class="form-select" onchange="updateStatsAndJournal()" style="width:auto; padding:5px 10px; font-size:12px;">
+          <option value="TOPSTEP">MNQ + MES (Topstep)</option>
           <option value="MNQ">Chỉ MNQ (NAS100)</option>
           <option value="MES">Chỉ MES (US500)</option>
         </select>
       </div>
-      <div style="font-size:12px; color:var(--muted);">👉 Bấm vào bất kỳ lệnh nào bên dưới để xem lại biểu đồ nến & giải thích chi tiết từng phút bên phải:</div>
+      <div style="font-size:12px; color:var(--muted);">Chọn 1 lệnh bên dưới để xem biểu đồ nến &amp; diễn biến từng phút bên phải:</div>
       <div id="journalItemsContainer" style="display:flex; flex-direction:column; gap:8px;"></div>
     </div>
 
     <div class="j-detail-card">
-      <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:8px; flex-wrap:wrap; gap:6px;">
-        <h3 id="detailTitle" style="font-size:15px; color:var(--blue);">🔍 CHI TIẾT LỆNH: Chọn 1 lệnh bên trái</h3>
+      <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border); padding-bottom:10px; flex-wrap:wrap; gap:8px;">
+        <h3 id="detailTitle" style="font-size:15px; font-weight:700; color:#f8fafc;">Chi Tiết Lệnh: Chọn 1 lệnh bên trái</h3>
         <span id="detailStateBadge" class="pill-ok">--</span>
       </div>
       <div class="detail-metrics" id="detailMetricsGrid"></div>
@@ -1340,47 +1701,49 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 
   <!-- ==================== TAB 3: TOPSTEPX EXECUTION & COMPLIANCE CENTER ==================== -->
-  <div id="autoTabView" style="display:none; grid-template-columns: 1fr 1fr; gap: 12px;">
+  <div class="auto-layout" id="autoTabView" style="display:none;">
     <!-- PANEL 1: SAFE TELEGRAM + 1-CLICK COPY TICKET (100% COMPLIANT FOR COMBINE, XFA & LIVE FUNDED) -->
     <div class="sym-panel">
       <div class="sym-header">
-        <span class="sym-title" style="color:#4ade80;">🛡️ CÁCH AN TOÀN NHẤT ($0 PHÍ API): TELEGRAM BÁO KÈO + PHIẾU LỆNH 0.25 TICK</span>
+        <span class="sym-title" style="color:#34d399;">Telegram Báo Kèo + Phiếu Lệnh 0.25 Tick ($0 Phí)</span>
         <span class="pill-ok" id="autoModeBadge">KHUYÊN DÙNG 100%</span>
       </div>
-      <div style="font-size:12.5px; color:#cbd5e1; line-height:1.5; background:#090e1a; padding:10px 12px; border-radius:8px; border-left:3px solid #22c55e;">
+      <div class="callout-box green">
         <b>Tại sao cách này an toàn tuyệt đối cho gói $49?</b><br>
         • Hợp lệ 100% trên cả <b>Combine, Express Funded (XFA) và Live Funded (LFA)</b>.<br>
-        • <b>$0 tốn phí mua API ProjectX</b> (~$29/tháng) và <b>0% rủi ro bot click nhầm mất SL</b> trên web.<br>
-        • Khi đóng nến <code>:01.5s</code> có kèo chuẩn, Cloud gửi thẳng phiếu lệnh vào <b>Telegram</b> của bạn (đã làm tròn chuẩn <code>0.25 tick</code> của sàn CME): bạn chỉ mất 5 giây nhập đúng số Micro, Limit, SL (-$200) và TP vào TopstepX!
+        • <b>$0 tốn phí API ProjectX</b> (~$29/tháng) và <b>0% rủi ro bot click nhầm mất SL</b>.<br>
+        • Khi đóng nến <code>:01.5s</code> có kèo chuẩn, Cloud gửi thẳng phiếu lệnh vào <b>Telegram</b> (đã làm tròn chuẩn <code>0.25 tick</code> CME) để bạn nhập nhanh trong 5 giây.
       </div>
 
-      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px;">
+      <div class="form-grid-2">
         <div>
-          <label style="font-size:11.5px; color:#38bdf8; font-weight:700;">📲 Telegram Bot Token (Từ @BotFather):</label>
-          <input id="cfgTgToken" type="password" placeholder="VD: 7123456:AAH..." style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
+          <label class="form-lbl">Telegram Bot Token (Từ @BotFather)</label>
+          <input id="cfgTgToken" class="form-input" type="password" placeholder="VD: 7123456:AAH...">
         </div>
         <div>
-          <label style="font-size:11.5px; color:#38bdf8; font-weight:700;">📲 Telegram Chat ID (Từ @userinfobot):</label>
-          <input id="cfgTgChat" type="text" placeholder="VD: 123456789" style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
+          <label class="form-lbl">Telegram Chat ID (Từ @userinfobot)</label>
+          <input id="cfgTgChat" class="form-input" type="text" placeholder="VD: 123456789">
         </div>
       </div>
 
-      <div id="liveTicketCopyBox" style="background:#050811; border:1px solid #334155; border-radius:8px; padding:10px; font-family:monospace; font-size:12px; color:#fde047;">
-        ⏳ Chưa có lệnh đang chờ (PENDING) trong phiên hôm nay. Khi xuất hiện hộp FVG, phiếu copy từng giá trị (Limit / SL / TP / Micro) sẽ hiện tại đây!
+      <div id="liveTicketCopyBox" class="ticket-box">
+        Chưa có lệnh đang chờ (PENDING) trong phiên hôm nay. Khi xuất hiện hộp FVG, phiếu copy Limit / SL / TP / Micro sẽ hiện tại đây.
       </div>
 
+      <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+        <button class="btn-action btn-green" onclick="saveAutoConfig()">Lưu Cấu Hình</button>
+        <button class="btn-action btn-purple" onclick="detectTelegramChat()">Tự Dò Chat ID</button>
+        <button class="btn-action btn-blue" onclick="testFireOrder()">Bắn Thử Telegram</button>
+        <button class="btn-action btn-amber" id="btnPauseTonight" onclick="togglePauseTonight()">Tạm Nghỉ Đêm Nay</button>
+        <button class="btn-action btn-slate" onclick="triggerSelfUpdate()">Kéo Code Mới Từ GitHub</button>
+      </div>
       <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
-        <button class="tab-btn" style="background:#059669; color:#fff; border-color:#34d399;" onclick="saveAutoConfig()">💾 Lưu Cấu Hình</button>
-        <button class="tab-btn" style="background:#7c3aed; color:#fff; border-color:#a855f7;" onclick="detectTelegramChat()">🔍 Tự Dò Chat ID</button>
-        <button class="tab-btn" style="background:#0284c7; color:#fff; border-color:#38bdf8;" onclick="testFireOrder()">🚀 Bắn Thử Lệnh Nháp Qua Telegram</button>
-        <button class="tab-btn" id="btnPauseTonight" style="background:#b45309; color:#fff; border-color:#f59e0b;" onclick="togglePauseTonight()">⏸️ Tạm Nghỉ Đêm Nay (Né Tin Bão)</button>
-        <button class="tab-btn" style="background:#334155; color:#fff; border-color:#64748b;" onclick="triggerSelfUpdate()">🔄 Kéo Code Mới Từ GitHub</button>
-        <span id="pauseStatusBadge" class="pill-ok">🟢 Sẵn sàng bắn kèo</span>
-        <span id="cfgSaveMsg" style="font-size:12.5px; color:#4ade80; align-self:center; font-weight:700;"></span>
+        <span id="pauseStatusBadge" class="pill-ok">Sẵn sàng bắn kèo</span>
+        <span id="cfgSaveMsg" style="font-size:12.5px; color:#34d399; font-weight:600;"></span>
       </div>
 
       <div class="timeline-box">
-        <div style="font-size:12px; font-weight:800; color:var(--gold);">📡 NHẬT KÝ TÍN HIỆU & BẮN LỆNH (AUTO-EXECUTION LOGS):</div>
+        <div style="font-size:12px; font-weight:700; color:var(--text);">Nhật Ký Tín Hiệu &amp; Bắn Lệnh (Execution Logs)</div>
         <div id="execLogsBox" style="font-size:12px; color:var(--muted); display:flex; flex-direction:column; gap:6px;">Chưa có tín hiệu bắn mới trong phiên này.</div>
       </div>
     </div>
@@ -1388,53 +1751,54 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <!-- PANEL 2: OFFICIAL PROJECTX GATEWAY API (LOCAL MAC HOME IP ONLY) -->
     <div class="sym-panel">
       <div class="sym-header">
-        <span class="sym-title" style="color:#facc15;">⚙️ TÙY CHỌN AUTO-API CHÍNH CHỦ PROJECTX (CHỈ CHẠY TỪ MÁY MAC IP NHÀ RIÊNG)</span>
+        <span class="sym-title" style="color:#fbbf24;">Tùy Chọn Auto-API ProjectX (Chỉ IP Nhà Riêng)</span>
         <span class="pill-wait" id="cloudIpGuardBadge">Đang kiểm tra IP...</span>
       </div>
-      <div style="font-size:12.5px; color:#cbd5e1; line-height:1.5; background:#090e1a; padding:10px 12px; border-radius:8px; border-left:3px solid #ef4444;">
-        <b>⚠️ Quy định & Cài đặt BẮT BUỘC của TopstepX (Tránh từ chối lệnh & khóa tài khoản):</b><br>
-        1. Topstep <b>CẤM bắn lệnh từ Cloud/VPS</b> (Render/AWS) -> Hệ thống đã <b>tự khóa chặn</b> không cho Render Cloud tự gửi lệnh API.<br>
-        2. Nếu chạy Auto-API hoàn toàn, bạn phải bật chế độ này trên <b>Chromebook / Mac ở nhà (`http://localhost:8765`)</b> và mua gói <b>ProjectX API Access</b> trên TopstepX (dùng cho Combine & XFA).<br>
-        3. <b style="color:#facc15;">QUAN TRỌNG (Auto OCO Brackets):</b> Vào TopstepX &rarr; <b>Settings &rarr; Risk Settings</b> &rarr; bấm nút <b>"Switch to Auto OCO Brackets"</b> (nếu để mặc định <i>Position Brackets</i> sàn sẽ từ chối lệnh báo <code>errorCode 2</code>!).
+      <div class="callout-box red">
+        <b>Quy định &amp; Cài đặt BẮT BUỘC của TopstepX:</b><br>
+        1. Topstep <b>CẤM bắn lệnh từ Cloud/VPS</b> -> Hệ thống đã <b>tự khóa chặn</b> không cho Render Cloud tự gửi lệnh API.<br>
+        2. Chạy Auto-API hoàn toàn phải bật trên <b>Chromebook / Mac ở nhà (<code>http://localhost:8765</code>)</b> và có gói <b>ProjectX API Access</b> (Combine &amp; XFA).<br>
+        3. <b style="color:#fbbf24;">QUAN TRỌNG (Auto OCO Brackets):</b> Vào TopstepX &rarr; <b>Settings &rarr; Risk Settings</b> &rarr; bấm <b>"Switch to Auto OCO Brackets"</b> (nếu để <i>Position Brackets</i> sàn báo <code>errorCode 2</code>).
       </div>
 
-      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px;">
+      <div class="form-grid-2">
         <div>
-          <label style="font-size:11.5px; color:var(--gold); font-weight:700;">Chế độ Bắn Lệnh:</label>
-          <select id="cfgMode" style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #38bdf8; padding:8px; border-radius:6px; font-weight:700;">
-            <option value="TELEGRAM_MANUAL">🛡️ Khuyên dùng: Báo Telegram + Nhập tay 5s ($0 phí)</option>
-            <option value="LOCAL_PROJECTX_API">⚡ Auto ProjectX API Chính Chủ (Chỉ từ máy Mac ở nhà)</option>
+          <label class="form-lbl">Chế độ Bắn Lệnh</label>
+          <select id="cfgMode" class="form-select">
+            <option value="TELEGRAM_MANUAL">Khuyên dùng: Báo Telegram + Nhập tay 5s ($0 phí)</option>
+            <option value="LOCAL_PROJECTX_API">Auto ProjectX API Chính Chủ (Máy nhà)</option>
           </select>
         </div>
         <div>
-          <label style="font-size:11.5px; color:var(--gold); font-weight:700;">Numeric Account ID TopstepX:</label>
-          <input id="cfgAccountId" type="text" placeholder="VD: 1234567 (Số ID tài khoản)" style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
+          <label class="form-lbl">Numeric Account ID TopstepX</label>
+          <input id="cfgAccountId" class="form-input" type="text" placeholder="VD: 1234567 (Số ID tài khoản)">
         </div>
         <div>
-          <label style="font-size:11.5px; color:var(--muted);">TopstepX / ProjectX Username:</label>
-          <input id="cfgUser" type="text" placeholder="Username đăng nhập TopstepX" style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
+          <label class="form-lbl">TopstepX / ProjectX Username</label>
+          <input id="cfgUser" class="form-input" type="text" placeholder="Username đăng nhập TopstepX">
         </div>
         <div>
-          <label style="font-size:11.5px; color:var(--muted);">ProjectX API Key (Settings -> API):</label>
-          <input id="cfgApiKey" type="password" placeholder="Dán API Key ProjectX..." style="width:100%; margin-top:4px; background:#060a12; color:#fff; border:1px solid #334155; padding:8px; border-radius:6px;">
+          <label class="form-lbl">ProjectX API Key (Settings &rarr; API)</label>
+          <input id="cfgApiKey" class="form-input" type="password" placeholder="Dán API Key ProjectX...">
         </div>
       </div>
 
       <div style="display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
-        <button class="tab-btn" style="background:#0f766e; color:#fff; border-color:#2dd4bf;" onclick="checkProjectXAccounts()">🔍 Tự Lấy Account ID TopstepX</button>
-        <span id="pxAccountsBox" style="font-size:12px; color:#94a3b8;">Bấm nút sau khi nhập Username + API Key trên máy nhà để tự điền Numeric Account ID.</span>
+        <button class="btn-action btn-teal" onclick="checkProjectXAccounts()">Tự Lấy Account ID TopstepX</button>
+        <span id="pxAccountsBox" style="font-size:12px; color:var(--muted);">Nhập Username + API Key trên máy nhà để tự điền Account ID.</span>
       </div>
 
-      <div style="background:#090e1a; border:1px solid #1e293b; border-radius:8px; padding:10px 12px; font-size:12px; line-height:1.55; color:#cbd5e1;">
-        <b style="color:var(--blue);">✅ Checklist 5 Luật Vàng Topstep 50K Đã Khóa Sẵn Trong Bot:</b><br>
+      <div class="callout-box">
+        <b style="color:var(--blue);">Checklist 5 Luật Vàng Topstep 50K Đã Khóa Sẵn Trong Bot:</b><br>
         • <b>Tài khoản 50K:</b> Mục tiêu <b>+$3,000</b> | Max Loss Limit EOD: <b>-$2,000</b> (khóa ở $50,000 khi đóng ngày đạt $52,000).<br>
-        • <b>Luật Consistency 55%:</b> 1 ngày không vượt quá <b>+$1,650</b> (Lệnh của bot thắng chuẩn ~+$400 -> cực kỳ an toàn!).<br>
-        • <b>Đóng hết trước giờ sàn (15:10 CT / 04:10 VN):</b> Bot tự cắt EOD lúc <b>03:45 VN (15:45 NY)</b> sớm hơn hạn 25 phút.<br>
-        • <b>Luật Tin Đỏ (News Trading):</b> Tránh bấm lệnh mới trong 10 phút quanh tin <b>FOMC, NFP, CPI, PPI</b>.<br>
-        • <b>Lưu ý Render Cloud Free:</b> Cấu hình nhập trên web Render sẽ reset khi Render restart — muốn giữ vĩnh viễn trên Cloud hãy dán `TELEGRAM_BOT_TOKEN` & `TELEGRAM_CHAT_ID` vào mục <i>Environment Variables</i> trên dashboard Render!
+        • <b>Luật Consistency 55%:</b> 1 ngày không vượt <b>+$1,650</b> (Lệnh thắng chuẩn ~+$400 -> cực kỳ an toàn).<br>
+        • <b>Đóng hết trước giờ sàn (15:10 CT / 04:10 VN):</b> Bot tự cắt EOD lúc <b>03:45 VN (15:45 NY)</b> sớm 25 phút.<br>
+        • <b>Luật Tin Đỏ:</b> Tránh bấm lệnh mới quanh tin <b>FOMC, NFP, CPI, PPI</b>.<br>
+        • <b>Render Cloud Free:</b> Muốn giữ cấu hình vĩnh viễn trên Cloud hãy đặt <code>TELEGRAM_BOT_TOKEN</code> &amp; <code>TELEGRAM_CHAT_ID</code> trong Environment Variables trên Render.
       </div>
     </div>
   </div>
+</div>
 
 <script>
 let JOURNAL_DATA = [];
@@ -1494,10 +1858,10 @@ function renderAutoExecPanel(cfg, logs, isCloudEnv, leftSnap, rightSnap, todayNy
   if (tBox) {
     if (activeSnap) {
       const o = activeSnap.order;
-      tBox.innerHTML = `🎯 <b>KÈO LIVE: ${activeSnap.short_sym} ${o.dir} ${o.micros} Micro (${o.state})</b><br>
-        • Limit Entry: <b>${o.entry}</b> <button onclick="copyVal('${o.entry}','Entry')" style="padding:2px 6px;cursor:pointer;">Copy</button><br>
-        • Stop Loss (-$${o.risk_usd.toFixed(0)}): <b>${o.sl}</b> <button onclick="copyVal('${o.sl}','SL')" style="padding:2px 6px;cursor:pointer;">Copy</button><br>
-        • Take Profit (+$${(o.tp_usd||o.risk_usd*2).toFixed(0)}): <b>${o.tp}</b> <button onclick="copyVal('${o.tp}','TP')" style="padding:2px 6px;cursor:pointer;">Copy</button>`;
+      tBox.innerHTML = `<b>KÈO LIVE: ${activeSnap.short_sym} ${o.dir} ${o.micros} Micro (${o.state})</b><br>
+        • Limit Entry: <b>${o.entry}</b> <button class="btn-copy-xs" onclick="copyVal('${o.entry}','Entry')">Copy</button><br>
+        • Stop Loss (-$${o.risk_usd.toFixed(0)}): <b>${o.sl}</b> <button class="btn-copy-xs" onclick="copyVal('${o.sl}','SL')">Copy</button><br>
+        • Take Profit (+$${(o.tp_usd||o.risk_usd*2).toFixed(0)}): <b>${o.tp}</b> <button class="btn-copy-xs" onclick="copyVal('${o.tp}','TP')">Copy</button>`;
     } else {
       tBox.innerHTML = `🟢 Hiện tại phiên hôm nay chưa có lệnh đang treo. Khi có hộp FVG đóng nến lúc :01.5s, phiếu copy chuẩn 0.25 tick sẽ bật sáng tại đây!`;
     }
@@ -1624,9 +1988,9 @@ function startWallClockTicker() {
 
 function renderSymbolPanel(prefix, snap) {
   if (!snap) return;
-  document.getElementById(prefix + 'Title').textContent = `📈 BIỂU ĐỒ LIVE: ${snap.sym_label}`;
-  document.getElementById(prefix + 'PriceBadge').textContent = `Giá: ${snap.price.toLocaleString('en-US', {minimumFractionDigits:2})} | VWAP: ${snap.vwap.toLocaleString('en-US', {minimumFractionDigits:1})}`;
-  document.getElementById(prefix + 'Headline').textContent = `🤖 Tóm tắt trạng thái: ${snap.summary_headline}`;
+  document.getElementById(prefix + 'Title').textContent = `${snap.sym_label}`;
+  document.getElementById(prefix + 'PriceBadge').textContent = `${snap.price.toLocaleString('en-US', {minimumFractionDigits:2})}  •  VWAP ${snap.vwap.toLocaleString('en-US', {minimumFractionDigits:1})}`;
+  document.getElementById(prefix + 'Headline').textContent = `${snap.summary_headline}`;
   drawCandlestickChart(prefix + 'Canvas', snap.bars);
 
   const ord = snap.order;
@@ -1786,6 +2150,8 @@ function drawCandlestickChart(canvasId, visibleBars) {
   const ctx = canvas.getContext('2d');
   const W = canvas.width, H = canvas.height;
   ctx.clearRect(0, 0, W, H);
+  ctx.fillStyle = '#090e18';
+  ctx.fillRect(0, 0, W, H);
 
   let minP = Infinity, maxP = -Infinity;
   visibleBars.forEach(b => {
@@ -1794,34 +2160,38 @@ function drawCandlestickChart(canvasId, visibleBars) {
     if (b.order) { minP = Math.min(minP, b.order.sl, b.order.tp); maxP = Math.max(maxP, b.order.sl, b.order.tp); }
   });
   minP = Math.min(minP, orLow); maxP = Math.max(maxP, orHigh);
-  const pad = (maxP - minP) * 0.12 || 10;
+  const pad = (maxP - minP) * 0.14 || 10;
   minP -= pad; maxP += pad;
+  const plotW = W - 74;
   const yOf = p => H - 26 - ((p - minP) / (maxP - minP)) * (H - 46);
-  const stepX = (W - 88) / Math.max(visibleBars.length + 2, 18);
+  const stepX = (W - 92) / Math.max(visibleBars.length + 2, 18);
 
-  // Price grid
-  ctx.strokeStyle = '#1e293b'; ctx.lineWidth = 1;
+  // Subtle TradingView-style price grid & right axis
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.08)';
+  ctx.lineWidth = 1;
   for (let g = 0; g < 5; g++) {
     const py = 18 + g * ((H - 46) / 4);
     const price = maxP - (g / 4) * (maxP - minP);
-    ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(W - 74, py); ctx.stroke();
-    ctx.fillStyle = '#94a3b8'; ctx.font = '10.5px monospace';
-    ctx.fillText(price.toFixed(1), W - 70, py + 4);
+    ctx.beginPath(); ctx.moveTo(0, py); ctx.lineTo(plotW, py); ctx.stroke();
+    ctx.fillStyle = '#64748b'; ctx.font = '10.5px "JetBrains Mono", monospace';
+    ctx.fillText(price.toFixed(1), plotW + 6, py + 4);
   }
+  ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+  ctx.beginPath(); ctx.moveTo(plotW, 0); ctx.lineTo(plotW, H - 20); ctx.stroke();
 
   // OR15 Corridor
   const yOrH = yOf(orHigh), yOrL = yOf(orLow);
-  ctx.fillStyle = 'rgba(56, 189, 248, 0.06)';
-  ctx.fillRect(0, yOrH, W - 74, yOrL - yOrH);
-  ctx.strokeStyle = '#22c55e'; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5;
-  ctx.beginPath(); ctx.moveTo(0, yOrH); ctx.lineTo(W - 74, yOrH); ctx.stroke();
-  ctx.fillStyle = '#4ade80'; ctx.font = 'bold 10.5px sans-serif';
-  ctx.fillText(`Đỉnh mở cửa OR15 (${orHigh})`, 8, yOrH - 5);
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.045)';
+  ctx.fillRect(0, yOrH, plotW, yOrL - yOrH);
+  ctx.strokeStyle = 'rgba(16, 185, 129, 0.75)'; ctx.setLineDash([4, 4]); ctx.lineWidth = 1.25;
+  ctx.beginPath(); ctx.moveTo(0, yOrH); ctx.lineTo(plotW, yOrH); ctx.stroke();
+  ctx.fillStyle = '#34d399'; ctx.font = '600 10px Inter, sans-serif';
+  ctx.fillText(`OR15 High (${orHigh})`, 8, yOrH - 5);
 
-  ctx.strokeStyle = '#ef4444';
-  ctx.beginPath(); ctx.moveTo(0, yOrL); ctx.lineTo(W - 74, yOrL); ctx.stroke();
-  ctx.fillStyle = '#f87171';
-  ctx.fillText(`Đáy mở cửa OR15 (${orLow})`, 8, yOrL + 13);
+  ctx.strokeStyle = 'rgba(244, 63, 94, 0.75)';
+  ctx.beginPath(); ctx.moveTo(0, yOrL); ctx.lineTo(plotW, yOrL); ctx.stroke();
+  ctx.fillStyle = '#fb7185';
+  ctx.fillText(`OR15 Low (${orLow})`, 8, yOrL + 13);
   ctx.setLineDash([]);
 
   // Active Order Box
@@ -1829,32 +2199,32 @@ function drawCandlestickChart(canvasId, visibleBars) {
   if (lastB.order) {
     const ord = lastB.order;
     const xStart = Math.max(0, (ord.signal_idx - 2)) * stepX + 14;
-    const xEnd = visibleBars.length * stepX + 20;
+    const xEnd = Math.min(plotW, visibleBars.length * stepX + 20);
     const yFvgH = yOf(ord.fvg_high), yFvgL = yOf(ord.fvg_low);
-    ctx.fillStyle = 'rgba(250, 204, 21, 0.25)';
-    ctx.strokeStyle = '#facc15';
+    ctx.fillStyle = 'rgba(245, 158, 11, 0.16)';
+    ctx.strokeStyle = 'rgba(245, 158, 11, 0.7)';
     ctx.fillRect(xStart, yFvgH, xEnd - xStart, Math.max(4, yFvgL - yFvgH));
     ctx.strokeRect(xStart, yFvgH, xEnd - xStart, Math.max(4, yFvgL - yFvgH));
 
     const yEnt = yOf(ord.entry), ySl = yOf(ord.sl), yTp = yOf(ord.tp), yBe = yOf(ord.be_trig);
-    ctx.fillStyle = 'rgba(34, 197, 94, 0.13)';
+    ctx.fillStyle = 'rgba(16, 185, 129, 0.10)';
     ctx.fillRect(xStart, Math.min(yEnt, yTp), xEnd - xStart, Math.abs(yTp - yEnt));
-    ctx.fillStyle = 'rgba(239, 68, 68, 0.15)';
+    ctx.fillStyle = 'rgba(244, 63, 94, 0.11)';
     ctx.fillRect(xStart, Math.min(yEnt, ySl), xEnd - xStart, Math.abs(ySl - yEnt));
 
-    ctx.strokeStyle = '#fde047'; ctx.setLineDash([3, 3]);
+    ctx.strokeStyle = 'rgba(250, 204, 21, 0.8)'; ctx.setLineDash([3, 3]);
     ctx.beginPath(); ctx.moveTo(xStart, yBe); ctx.lineTo(xEnd, yBe); ctx.stroke();
     ctx.setLineDash([]);
 
-    ctx.font = 'bold 11px sans-serif';
-    ctx.fillStyle = '#facc15'; ctx.fillText(`🎯 Điểm vào Limit: ${ord.entry} (${ord.micros} Micro)`, xStart + 5, yEnt - 4);
-    ctx.fillStyle = '#fde047'; ctx.fillText(`🛡️ Mốc kéo Hòa Vốn (+1.3R): ${ord.be_trig}`, xStart + 5, yBe - 4);
-    ctx.fillStyle = '#4ade80'; ctx.fillText(`💰 Chốt Lời (+2R): ${ord.tp}`, xStart + 5, yTp - 4);
-    ctx.fillStyle = '#f87171'; ctx.fillText(`🛑 Cắt Lỗ: ${ord.sl}`, xStart + 5, ySl + 12);
+    ctx.font = '600 10.5px "JetBrains Mono", monospace';
+    ctx.fillStyle = '#fbbf24'; ctx.fillText(`Limit ${ord.entry} (${ord.micros}M)`, xStart + 5, yEnt - 4);
+    ctx.fillStyle = '#fde047'; ctx.fillText(`BE +1.3R: ${ord.be_trig}`, xStart + 5, yBe - 4);
+    ctx.fillStyle = '#34d399'; ctx.fillText(`TP +2R: ${ord.tp}`, xStart + 5, yTp - 4);
+    ctx.fillStyle = '#fb7185'; ctx.fillText(`SL: ${ord.sl}`, xStart + 5, ySl + 12);
   }
 
   // Session VWAP Line
-  ctx.strokeStyle = '#a855f7'; ctx.lineWidth = 2; ctx.beginPath();
+  ctx.strokeStyle = '#c084fc'; ctx.lineWidth = 1.8; ctx.beginPath();
   let startedVwap = false;
   visibleBars.forEach((b, i) => {
     if (b.vwap === null || b.vwap < minP || b.vwap > maxP) return;
@@ -1863,21 +2233,22 @@ function drawCandlestickChart(canvasId, visibleBars) {
   });
   ctx.stroke();
 
-  // Candlesticks
+  // TradingView Candlesticks
   visibleBars.forEach((b, i) => {
     const cx = i * stepX + 18;
     const isBull = b.close >= b.open;
-    ctx.strokeStyle = isBull ? '#22c55e' : '#ef4444';
-    ctx.fillStyle = isBull ? '#22c55e' : '#ef4444';
-    ctx.lineWidth = 1.3;
+    const col = isBull ? '#26a69a' : '#ef5350';
+    ctx.strokeStyle = col;
+    ctx.fillStyle = col;
+    ctx.lineWidth = 1.25;
     ctx.beginPath(); ctx.moveTo(cx, yOf(b.high)); ctx.lineTo(cx, yOf(b.low)); ctx.stroke();
     const yTop = yOf(Math.max(b.open, b.close));
     const yBot = yOf(Math.min(b.open, b.close));
     const bw = Math.max(4, stepX * 0.62);
     ctx.fillRect(cx - bw / 2, yTop, bw, Math.max(2, yBot - yTop));
     if (i % 5 === 0) {
-      ctx.fillStyle = '#64748b'; ctx.font = '10px sans-serif';
-      ctx.fillText(b.time_vn, cx - 12, H - 7);
+      ctx.fillStyle = '#64748b'; ctx.font = '10px "JetBrains Mono", monospace';
+      ctx.fillText(b.time_vn, cx - 13, H - 7);
     }
   });
 }

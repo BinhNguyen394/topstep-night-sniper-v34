@@ -3,7 +3,7 @@
 Locked Strategy:
 - Method: Night Sniper v3.4 Chuẩn An Toàn (OR15 + 4x EMA + Session VWAP + FVG Limit)
 - Markets: MNQ (NAS100) + MES (US500) with Strict Timestamp No-Overlap (MNQ priority) & 1-Loss Stop
-- Hard Risk Lock: Max Stop Loss -$200.00/trade (rounded to 0.25 CME tick), Max 6 Micros, BE +1.3R, TP +2.0R, EOD Flatten 15:45 NY.
+- Hard Risk Lock: Max Stop Loss -$200.00/trade (rounded to 0.25 CME tick), Max 6 Micros, BE +1.5R, TP +2.5R, EOD Flatten 15:45 NY.
 """
 
 from __future__ import annotations
@@ -406,7 +406,7 @@ def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, dat
         "sl_ticks": sl_ticks,
         "tp_ticks": tp_ticks,
         "max_risk_usd": float(order_dict.get("risk_usd", 200.0)),
-        "expected_tp_usd": float(order_dict.get("tp_usd", 400.0)),
+        "expected_tp_usd": float(order_dict.get("tp_usd", 500.0)),
         "strategy": "Night_Sniper_v3.4_Safe_200SL",
     }
 
@@ -540,8 +540,8 @@ def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, dat
             f"• Mã: *{sym}* | Lệnh: *{dir_vi} {payload['micros']} Micro*\n"
             f"• Giá vào Limit: `{entry_p:.2f}`\n"
             f"• Cắt lỗ khóa cứng: `{sl_p:.2f}` (`-${payload['max_risk_usd']:.0f}` | `{sl_ticks}` ticks)\n"
-            f"• Mốc kéo Hòa vốn (+1.3R): `{be_p:.2f}`\n"
-            f"• Chốt lời (+2.0R): `{tp_p:.2f}` (`+${payload['expected_tp_usd']:.0f}` | `{tp_ticks}` ticks)\n"
+            f"• Mốc kéo Hòa vốn (+1.5R): `{be_p:.2f}`\n"
+            f"• Chốt lời (+2.5R): `{tp_p:.2f}` (`+${payload['expected_tp_usd']:.0f}` | `{tp_ticks}` ticks)\n"
             f"• Sàn TopstepX: {px_tg_line}{graft_note}"
         )
         results["telegram"] = _send_telegram_text(cfg, msg, force=is_test)
@@ -847,7 +847,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                         active_order["realized_usd"] = round(tp_pts * pt_val * active_order["micros"] - active_order["micros"] * 2.20, 2)
                         timeline_events.append({
                             "time_vn": t_vn_bar,
-                            "tag": "CHỐT LỜI (+2R)",
+                            "tag": "CHỐT LỜI (+2.5R)",
                             "color": "#22c55e",
                             "text": f"Giá chạm đích Chốt lời {active_order['tp']:,.2f}! Đút túi +${active_order['realized_usd']:.0f} USD!",
                         })
@@ -874,7 +874,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "time_vn": t_vn_bar,
                             "tag": "KÉO SL HÒA VỐN",
                             "color": "#facc15",
-                            "text": f"Giá tăng đạt mốc an toàn (+1.3R = {active_order['be_trig']:,.2f}) -> Bot tự động dời Cắt lỗ lên {active_order['sl']:,.2f} (có hiệu lực từ nến kế tiếp). Lệnh này từ giờ KHÔNG THỂ THUA!",
+                            "text": f"Giá tăng đạt mốc an toàn (+1.5R = {active_order['be_trig']:,.2f}) -> Bot tự động dời Cắt lỗ lên {active_order['sl']:,.2f} (có hiệu lực từ nến kế tiếp). Lệnh này từ giờ KHÔNG THỂ THUA!",
                         })
                 else:
                     # Strictly conservative bar order for SHORT: check SL first, then TP, then move BE for NEXT bar
@@ -909,7 +909,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                         active_order["realized_usd"] = round(tp_pts * pt_val * active_order["micros"] - active_order["micros"] * 2.20, 2)
                         timeline_events.append({
                             "time_vn": t_vn_bar,
-                            "tag": "CHỐT LỜI (+2R)",
+                            "tag": "CHỐT LỜI (+2.5R)",
                             "color": "#22c55e",
                             "text": f"Giá chạm đích Chốt lời {active_order['tp']:,.2f}! Đút túi +${active_order['realized_usd']:.0f} USD!",
                         })
@@ -936,7 +936,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                             "time_vn": t_vn_bar,
                             "tag": "KÉO SL HÒA VỐN",
                             "color": "#facc15",
-                            "text": f"Giá giảm đạt mốc an toàn (+1.3R = {active_order['be_trig']:,.2f}) -> Bot tự dời Cắt lỗ xuống {active_order['sl']:,.2f} (có hiệu lực từ nến kế tiếp). Lệnh này KHÔNG THỂ THUA!",
+                            "text": f"Giá giảm đạt mốc an toàn (+1.5R = {active_order['be_trig']:,.2f}) -> Bot tự dời Cắt lỗ xuống {active_order['sl']:,.2f} (có hiệu lực từ nến kế tiếp). Lệnh này KHÔNG THỂ THUA!",
                         })
 
         is_bar_closed = (not is_live_today) or (times_idx[i] + pd.Timedelta(minutes=5) <= now_ny)
@@ -959,8 +959,8 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                         if sl >= ent:
                             sl = _round_tick(ent - 0.25)
                         sl_pts = ent - sl
-                        tp = _round_tick(ent + 2.0 * sl_pts)
-                        be_trig = _round_tick(ent + 1.3 * sl_pts)
+                        tp = _round_tick(ent + 2.5 * sl_pts)
+                        be_trig = _round_tick(ent + 1.5 * sl_pts)
                         micros = max(1, min(max_micros, int(risk_budget // (sl_pts * pt_val + 2.20))))
                         r_usd = round(micros * (sl_pts * pt_val + 2.20), 2)
                         tp_usd = round(micros * ((tp - ent) * pt_val - 2.20), 2)
@@ -990,8 +990,8 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                         if sl <= ent:
                             sl = _round_tick(ent + 0.25)
                         sl_pts = sl - ent
-                        tp = _round_tick(ent - 2.0 * sl_pts)
-                        be_trig = _round_tick(ent - 1.3 * sl_pts)
+                        tp = _round_tick(ent - 2.5 * sl_pts)
+                        be_trig = _round_tick(ent - 1.5 * sl_pts)
                         micros = max(1, min(max_micros, int(risk_budget // (sl_pts * pt_val + 2.20))))
                         r_usd = round(micros * (sl_pts * pt_val + 2.20), 2)
                         tp_usd = round(micros * ((ent - tp) * pt_val - 2.20), 2)
@@ -1072,7 +1072,7 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
         st_map = {
             "PENDING": f"Đang treo lệnh chờ {active_order['dir']} LIMIT ({active_order['micros']} Micro) tại {active_order['entry']:,.2f}",
             "OPEN": f"Đang giữ lệnh {active_order['dir']} ({active_order['micros']} Micro) từ {active_order['entry']:,.2f} | Lãi/lỗ: {active_order['floating_usd']:+.0f} USD",
-            "CLOSED_TP": f"Đã Chốt lời thành công (+2R = +${active_order['realized_usd']:.0f} USD) tại {active_order['tp']:,.2f}",
+            "CLOSED_TP": f"Đã Chốt lời thành công (+2.5R = +${active_order['realized_usd']:.0f} USD) tại {active_order['tp']:,.2f}",
             "BREAKEVEN": f"Đã thoát Hòa vốn an toàn (+${active_order['realized_usd']:.0f} USD) tại {active_order['sl']:,.2f}",
             "CLOSED_SL": f"Đã Cắt lỗ đúng kỷ luật (-1R = -${active_order['risk_usd']:.0f} USD) tại {active_order['sl']:,.2f}",
             "EXPIRED": "Lệnh chờ quá 50 phút không khớp -> Đã tự hủy an toàn",
@@ -1727,7 +1727,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <span class="rule-chip safe" id="redNewsBadge">Lịch Tin Đỏ USD: Đang kiểm tra...</span>
     </div>
     <div class="method-desc-bar" id="methodDescText">
-      <b>Quy tắc thực chiến:</b> Quét song song <b>MNQ (NAS100)</b> và <b>MES (US500)</b> trong khung <b>21:45 – 01:30 VN</b> (09:45 – 13:30 NY, né FOMC 14:00 NY), tại 1 thời điểm chỉ vào tối đa 1 lệnh (No-Overlap — ưu tiên MNQ), SL tối đa -$200/lệnh, kéo Hòa vốn ở +1.3R, chốt lời +2.0R, thua 1 lệnh nghỉ hết đêm.
+      <b>Quy tắc thực chiến:</b> Quét song song <b>MNQ (NAS100)</b> và <b>MES (US500)</b> trong khung <b>21:45 – 01:30 VN</b> (09:45 – 13:30 NY, né FOMC 14:00 NY), tại 1 thời điểm chỉ vào tối đa 1 lệnh (No-Overlap — ưu tiên MNQ), SL tối đa -$200/lệnh, kéo Hòa vốn ở +1.5R, chốt lời +2.5R, thua 1 lệnh nghỉ hết đêm.
     </div>
   </div>
 
@@ -1765,8 +1765,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
       Khoảng trống mất cân bằng khi giá bứt tốc. Bot không mua đuổi mà đặt sẵn lệnh chờ (<b>Limit</b>) ở mép hộp vàng đợi giá hồi về đón.
     </div>
     <div class="g-item">
-      <b>5. Khóa SL -$200, Khiên Hòa Vốn (+1.3R) &amp; TP (+2R)</b>
-      Mỗi lệnh khóa cứng rủi ro tối đa <b>-$200 (-1R)</b>. Giá chạy đạt <b>+1.3R</b>, bot kéo SL về điểm vào -> Lệnh từ đó bất tử!
+      <b>5. Khóa SL -$200, Khiên Hòa Vốn (+1.5R) &amp; TP (+2.5R)</b>
+      Mỗi lệnh khóa cứng rủi ro tối đa <b>-$200 (-1R)</b>. Giá chạy đạt <b>+1.5R</b>, bot kéo SL về điểm vào -> Lệnh từ đó bất tử!
     </div>
   </div>
 
@@ -1922,7 +1922,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <div class="callout-box">
         <b style="color:var(--blue);">Checklist 5 Luật Vàng Topstep 50K Đã Khóa Sẵn Trong Bot:</b><br>
         • <b>Tài khoản 50K:</b> Mục tiêu <b>+$3,000</b> | Max Loss Limit EOD: <b>-$2,000</b> (khóa ở $50,000 khi đóng ngày đạt $52,000).<br>
-        • <b>Luật Consistency 55%:</b> 1 ngày không vượt <b>+$1,650</b> (Lệnh thắng chuẩn ~+$400 -> cực kỳ an toàn).<br>
+        • <b>Luật Consistency 55%:</b> 1 ngày không vượt <b>+$1,650</b> (Lệnh thắng chuẩn ~+$500 -> cực kỳ an toàn).<br>
         • <b>Đóng hết trước giờ sàn (15:10 CT / 04:10 VN):</b> Bot tự cắt EOD lúc <b>03:45 VN (15:45 NY)</b> sớm 25 phút.<br>
         • <b>Luật Tin Đỏ:</b> Tránh bấm lệnh mới quanh tin <b>FOMC, NFP, CPI, PPI</b>.<br>
         • <b>Render Cloud Free:</b> Muốn giữ cấu hình vĩnh viễn trên Cloud hãy đặt <code>TELEGRAM_BOT_TOKEN</code> &amp; <code>TELEGRAM_CHAT_ID</code> trong Environment Variables trên Render.
@@ -2214,7 +2214,7 @@ function renderJournalList() {
     const o = item.order;
     const isSel = (idx === selectedJournalIdx);
     let badgeColor = '#facc15', statusTxt = o.state;
-    if (o.state === 'CLOSED_TP') { badgeColor = '#4ade80'; statusTxt = `${o.closed_eod ? 'THẮNG EOD' : 'THẮNG +2R'} (+$${o.realized_usd.toFixed(0)})`; }
+    if (o.state === 'CLOSED_TP') { badgeColor = '#4ade80'; statusTxt = `${o.closed_eod ? 'THẮNG EOD' : 'THẮNG +2.5R'} (+$${o.realized_usd.toFixed(0)})`; }
     else if (o.state === 'BREAKEVEN') { badgeColor = '#fde047'; statusTxt = `HÒA VỐN (+$${o.realized_usd.toFixed(0)})`; }
     else if (o.state === 'CLOSED_SL') { badgeColor = '#f87171'; statusTxt = `${o.closed_eod ? 'ĐÓNG EOD' : 'CẮT LỖ -1R'} (${o.realized_usd.toFixed(0)}$)`; }
     else if (o.state === 'OPEN') { badgeColor = '#38bdf8'; statusTxt = `ĐANG CHẠY (${(o.floating_usd||0)>=0?'+':''}$${(o.floating_usd||0).toFixed(0)})`; }
@@ -2249,8 +2249,8 @@ function selectJournalTrade(idx) {
     <div class="dm-box"><span>Chiều & Khối lượng</span><b style="color:var(--blue)">${o.dir} ${o.micros} Micro</b></div>
     <div class="dm-box"><span>Giá Vào Limit (Mép FVG)</span><b style="color:#fff">${o.entry}</b></div>
     <div class="dm-box"><span>Cắt Lỗ Khóa Cứng (Tối Đa -$200)</span><b style="color:#f87171">${o.orig_sl} (-$${o.risk_usd.toFixed(0)})</b></div>
-    <div class="dm-box"><span>Mốc Kéo Hòa Vốn (+1.3R)</span><b style="color:#facc15">${o.be_trig}</b></div>
-    <div class="dm-box"><span>Đích Chốt Lời (+2.0R)</span><b style="color:#4ade80">${o.tp} (+$${tpExpected.toFixed(0)})</b></div>
+    <div class="dm-box"><span>Mốc Kéo Hòa Vốn (+1.5R)</span><b style="color:#facc15">${o.be_trig}</b></div>
+    <div class="dm-box"><span>Đích Chốt Lời (+2.5R)</span><b style="color:#4ade80">${o.tp} (+$${tpExpected.toFixed(0)})</b></div>
     <div class="dm-box"><span>Kết Quả Tiền Thực Tế</span><b style="color:${pnlVal>=0?'#4ade80':'#f87171'}">${pnlVal>=0?'+':''}$${pnlVal.toFixed(0)} USD</b></div>
   `;
 
@@ -2349,8 +2349,8 @@ function drawCandlestickChart(canvasId, visibleBars) {
 
     ctx.font = '600 10.5px "JetBrains Mono", monospace';
     ctx.fillStyle = '#fbbf24'; ctx.fillText(`Limit ${ord.entry} (${ord.micros}M)`, xStart + 5, yEnt - 4);
-    ctx.fillStyle = '#fde047'; ctx.fillText(`BE +1.3R: ${ord.be_trig}`, xStart + 5, yBe - 4);
-    ctx.fillStyle = '#34d399'; ctx.fillText(`TP +2R: ${ord.tp}`, xStart + 5, yTp - 4);
+    ctx.fillStyle = '#fde047'; ctx.fillText(`BE +1.5R: ${ord.be_trig}`, xStart + 5, yBe - 4);
+    ctx.fillStyle = '#34d399'; ctx.fillText(`TP +2.5R: ${ord.tp}`, xStart + 5, yTp - 4);
     ctx.fillStyle = '#fb7185'; ctx.fillText(`SL: ${ord.sl}`, xStart + 5, ySl + 12);
   }
 

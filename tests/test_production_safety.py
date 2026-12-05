@@ -399,15 +399,15 @@ class TestProductionSafety(_IsolatedStateMixin, unittest.TestCase):
             for k in ("entry", "sl", "orig_sl", "tp", "be_trig"):
                 val = float(o[k])
                 self.assertAlmostEqual(round(val / 0.25) * 0.25, val, places=6, msg=f"{t['id']} {k}={val}")
-            # Sizing, risk cap & exact 1.3R BE / 2.0R TP symmetry even when SL is clamped at -$200
+            # Sizing, risk cap & exact 1.5R BE / 2.5R TP symmetry even when SL is clamped at -$200
             self.assertTrue(1 <= int(o["micros"]) <= 6, msg=f"{t['id']} micros={o['micros']}")
             self.assertLessEqual(float(o["risk_usd"]), 200.0, msg=f"{t['id']} risk={o['risk_usd']}")
             sl_pts = abs(float(o["entry"]) - float(o["orig_sl"]))
             tp_r = abs(float(o["tp"]) - float(o["entry"])) / sl_pts
             be_r = abs(float(o["be_trig"]) - float(o["entry"])) / sl_pts
-            self.assertTrue(1.24 <= be_r <= 1.36, msg=f"{t['id']} be_R={be_r:.2f}")
-            self.assertTrue(1.94 <= tp_r <= 2.06, msg=f"{t['id']} tp_R={tp_r:.2f}")
-            self.assertLessEqual(float(o["tp_usd"]), 405.0, msg=f"{t['id']} tp_usd={o['tp_usd']}")
+            self.assertTrue(1.44 <= be_r <= 1.56, msg=f"{t['id']} be_R={be_r:.2f}")
+            self.assertTrue(2.44 <= tp_r <= 2.56, msg=f"{t['id']} tp_R={tp_r:.2f}")
+            self.assertLessEqual(float(o["tp_usd"]), 505.0, msg=f"{t['id']} tp_usd={o['tp_usd']}")
             # EOD check <= 15:45 NY
             if o.get("exit_ts"):
                 ex_ny = pd.Timestamp(o["exit_ts"]).tz_convert("America/New_York")

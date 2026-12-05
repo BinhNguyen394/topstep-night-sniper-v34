@@ -529,6 +529,8 @@ def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, dat
             pass
 
     # Instant Telegram Push Notification (always includes real ProjectX exchange result!)
+    is_graft_est = bool(order_dict.get("is_grafted"))
+    graft_note = "\n• ⚠️ _Giá ước tính từ Index+Basis (Yahoo Futures trễ 10p — đối chiếu mép FVG trên TopstepX)_" if is_graft_est else ""
     if cfg.get("telegram_bot_token") and cfg.get("telegram_chat_id"):
         node_tag = "☁️ CLOUD" if IS_CLOUD_ENV else "🏠 TRẠM NHÀ"
         dir_vi = "MUA (BUY LIMIT)" if payload["direction"] == "LONG" else "BÁN (SELL LIMIT)"
@@ -540,12 +542,12 @@ def dispatch_live_order_action(action_type: str, sym: str, order_dict: dict, dat
             f"• Cắt lỗ khóa cứng: `{sl_p:.2f}` (`-${payload['max_risk_usd']:.0f}` | `{sl_ticks}` ticks)\n"
             f"• Mốc kéo Hòa vốn (+1.3R): `{be_p:.2f}`\n"
             f"• Chốt lời (+2.0R): `{tp_p:.2f}` (`+${payload['expected_tp_usd']:.0f}` | `{tp_ticks}` ticks)\n"
-            f"• Sàn TopstepX: {px_tg_line}"
+            f"• Sàn TopstepX: {px_tg_line}{graft_note}"
         )
         results["telegram"] = _send_telegram_text(cfg, msg, force=is_test)
 
     log_entry = {
-        "time_vn": time.strftime("%H:%M:%S", time.localtime()),
+        "time_vn": pd.Timestamp.now(tz="Asia/Ho_Chi_Minh").strftime("%H:%M:%S"),
         "action": action_type,
         "sym": sym,
         "summary": f"{sym} {payload['direction']} {payload['micros']}M @ {entry_p:.2f} (SL: {sl_p:.2f} [-${payload['max_risk_usd']:.0f}] | TP: {tp_p:.2f})",
@@ -662,17 +664,20 @@ def _get_symbol_df(ticker: str) -> pd.DataFrame:
             HIST_DF_TS[ticker] = now
 
         base_hist = HIST_DF_CACHE[ticker]
-        tail_df = _dl_yf_bars(ticker, "2d")
+        tail_df = _dl_yf_bars(ticker, "5d")
         df = pd.concat([base_hist, tail_df])
         df = df[~df.index.duplicated(keep="last")].sort_index()
         df = df[df.index >= pd.Timestamp("2026-10-08", tz="America/New_York")]
         if df.empty:
             raise RuntimeError(f"Empty Yahoo bars returned for {ticker}")
+        df["is_grafted"] = False
 
         # If running on home Mac/Chromebook with ProjectX API enabled, overlay genuine 0-delay CME TopstepX bars
         short_sym = "MNQ" if "NQ" in ticker else "MES"
         px_bars = _dl_projectx_live_bars(short_sym)
         if px_bars is not None and len(px_bars) > 0:
+            px_bars = px_bars.copy()
+            px_bars["is_grafted"] = False
             latest_px_date = px_bars.index[-1].date()
             if (px_bars.index.date == latest_px_date).sum() >= 6:
                 df = df[df.index.date != latest_px_date]
@@ -683,7 +688,7 @@ def _get_symbol_df(ticker: str) -> pd.DataFrame:
             rt_map = {"NQ=F": "^NDX", "ES=F": "^GSPC"}
             if ticker in rt_map and len(df) >= 15:
                 try:
-                    ix = _dl_yf_bars(rt_map[ticker], "2d")
+                    ix = _dl_yf_bars(rt_map[ticker], "5d")
                     if ix is not None and not ix.empty:
                         now_ny = pd.Timestamp.now(tz="America/New_York")
                         last_fut_ts = df.index[-1]
@@ -704,6 +709,7 @@ def _get_symbol_df(ticker: str) -> pd.DataFrame:
                                     for col in ("open", "high", "low", "close"):
                                         newer[col] = ((newer[col] + basis) * 4.0).round() / 4.0
                                     newer["volume"] = med_fut_vol
+                                    newer["is_grafted"] = True
                                     df = pd.concat([df, newer])
                 except Exception:
                     pass
@@ -953,14 +959,15 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                         if sl >= ent:
                             sl = _round_tick(ent - 0.25)
                         sl_pts = ent - sl
-                        tp = _round_tick(ent + 2.0 * r_pts)
-                        be_trig = _round_tick(ent + 1.3 * r_pts)
+                        tp = _round_tick(ent + 2.0 * sl_pts)
+                        be_trig = _round_tick(ent + 1.3 * sl_pts)
                         micros = max(1, min(max_micros, int(risk_budget // (sl_pts * pt_val + 2.20))))
                         r_usd = round(micros * (sl_pts * pt_val + 2.20), 2)
                         tp_usd = round(micros * ((tp - ent) * pt_val - 2.20), 2)
+                        sig_graft = bool(day_df["is_grafted"].iloc[i]) if "is_grafted" in day_df.columns else False
                         active_order = {
                             "state": "PENDING", "dir": "LONG", "setup": setup_tag, "signal_idx": i, "signal_time_vn": t_vn_bar,
-                            "signal_ts": str(times_idx[i]),
+                            "signal_ts": str(times_idx[i]), "is_grafted": sig_graft,
                             "entry": ent, "sl": sl, "orig_sl": sl,
                             "tp": tp, "be_trig": be_trig,
                             "fvg_low": _round_tick(float(fvg.low)), "fvg_high": _round_tick(float(fvg.high)),
@@ -983,14 +990,15 @@ def _scan_day_session(day_df: pd.DataFrame, last_day, ticker: str, pt_val: float
                         if sl <= ent:
                             sl = _round_tick(ent + 0.25)
                         sl_pts = sl - ent
-                        tp = _round_tick(ent - 2.0 * r_pts)
-                        be_trig = _round_tick(ent - 1.3 * r_pts)
+                        tp = _round_tick(ent - 2.0 * sl_pts)
+                        be_trig = _round_tick(ent - 1.3 * sl_pts)
                         micros = max(1, min(max_micros, int(risk_budget // (sl_pts * pt_val + 2.20))))
                         r_usd = round(micros * (sl_pts * pt_val + 2.20), 2)
                         tp_usd = round(micros * ((ent - tp) * pt_val - 2.20), 2)
+                        sig_graft = bool(day_df["is_grafted"].iloc[i]) if "is_grafted" in day_df.columns else False
                         active_order = {
                             "state": "PENDING", "dir": "SHORT", "setup": setup_tag, "signal_idx": i, "signal_time_vn": t_vn_bar,
-                            "signal_ts": str(times_idx[i]),
+                            "signal_ts": str(times_idx[i]), "is_grafted": sig_graft,
                             "entry": ent, "sl": sl, "orig_sl": sl,
                             "tp": tp, "be_trig": be_trig,
                             "fvg_low": _round_tick(float(fvg.low)), "fvg_high": _round_tick(float(fvg.high)),
